@@ -1239,13 +1239,39 @@ class TestLicences(OffboardTestCase):
         self.assertEqual(fake.calls, [])
         self.assertIn("No licences found", self.actions())
 
-    def test_auto_assigned_licence_is_a_warning(self):
+    def test_auto_assigned_licence_is_a_manual_action_error(self):
         fake = FakeGam([(("user", U, "delete", "license"),
-                         (True, "Licence is auto-assigned and cannot be removed"))])
+                         (True, "Delete Failed: Combination of product and sku is "
+                                "invalid or the product has auto-assigned feature "
+                                "enabled"))])
         with gam(fake):
             offb.remove_licences(U, dry_run=False, cached_licences=LICENCES[:1])
-        self.assertTrue(any("auto-assigned" in w for w in offb.summary_warnings))
+        self.assertTrue(any("MANUAL ACTION" in e for e in offb.summary_errors))
         self.assertNotIn("Removed", self.actions())
+
+    def test_auto_licence_unassignment_refusal_is_a_manual_action_error(self):
+        """Live run 2026-12-01: exit 50, worded differently from the old refusal."""
+        out = ("User: u, License: 1010020028 (Google Workspace Business Standard), "
+               "Delete Failed: Auto License un-assignment is not allowed.")
+        fake = FakeGam([(("user", U, "delete", "license"), (False, out))])
+        with gam(fake):
+            offb.remove_licences(U, dry_run=False, cached_licences=LICENCES[:1])
+        sku = LICENCES[0][0]
+        self.assertTrue(any("MANUAL ACTION" in w and "License settings" in w
+                            and f"delete license {sku}" in w
+                            for w in offb.summary_errors))
+        self.assertEqual(len(offb.summary_errors), 1)
+        self.assertEqual(fake.calls[0][1]["non_fatal_patterns"],
+                         offb._AUTO_LICENCE_ERRORS)
+
+    def test_address_containing_auto_assigned_is_not_misread(self):
+        """A plain failure for an address with 'auto-assigned' in it stays an error."""
+        u = "auto-assigned-test@example.com"
+        out = f"User: {u}, License: 1010020028, Delete Failed: Backend Error"
+        with gam(FakeGam([(("user", u, "delete", "license"), (False, out))])):
+            offb.remove_licences(u, dry_run=False, cached_licences=LICENCES[:1])
+        self.assertTrue(offb.summary_errors)
+        self.assertFalse(any("MANUAL ACTION" in e for e in offb.summary_errors))
 
     def test_failed_delete_is_an_error(self):
         fake = FakeGam([(("user", U, "delete", "license"), (False, "boom"))])
@@ -1995,21 +2021,50 @@ class TestEmailBackupRestore(OffboardTestCase):
         self.assertIsNone(offb._parse_gam_size(fixture("show_drivesettings"), "nosuch"))
         self.assertIsNone(offb._parse_gam_size("limit: banana", "limit"))
 
-    def test_mailbox_estimate_subtracts_drive_usage(self):
-        """Was B23_1."""
-        out = (f"User: {U}\n  limit: 329.85 TB\n  usage: 12.5 GB\n"
-               "  usageInDrive: 2.5 GB\n  usageInDriveTrash: 0.5 GB\n")
-        with gam(FakeGam([(("user", U, "show", "drivesettings"), (True, out))])):
-            est = offb._estimate_mailbox_bytes(U)
-        gb = 1024 ** 3
-        self.assertEqual(est, int(12.5 * gb) - int(2.5 * gb) - int(0.5 * gb))
+    GYB_QUOTA = ("Service Usage:\n Gmail: 3.40gb\n Drive: 6.33gb\n"
+                 "quotaBytesTotal: 96.00tb\nquotaBytesUsedAggregate: 1.62tb\n"
+                 "quotaBytesUsedInTrash: 1.69mb\nquotaType: POOLED\n")
 
-    def test_mailbox_estimate_is_none_when_unparseable(self):
-        """Was B23_2."""
-        with gam(FakeGam([(("user", U, "show", "drivesettings"), (True, "garbage"))])):
-            self.assertIsNone(offb._estimate_mailbox_bytes(U))
-        with gam(FakeGam([(("user", U, "show", "drivesettings"), (False, ""))])):
-            self.assertIsNone(offb._estimate_mailbox_bytes(U))
+    def _quota_check(self, free_gb):
+        """Run check_gyb_access against the pooled-tenant quota output and `free_gb` free."""
+        done = subprocess.CompletedProcess([], 0, self.GYB_QUOTA, "")
+        free = mock.Mock(free=free_gb * 1024 ** 3)
+        with mock.patch.object(offb.subprocess, "run", return_value=done), \
+                mock.patch.object(offb.shutil, "disk_usage", return_value=free):
+            return offb.check_gyb_access(U)
+
+    def test_mailbox_size_read_from_gyb_quota(self):
+        """Pooled tenant, 2026-12-01: the per-user Gmail line, not the 1.62tb aggregate."""
+        self.assertEqual(offb._parse_gam_size(self.GYB_QUOTA, "Gmail"), int(3.40 * 1024 ** 3))
+
+    def test_unreadable_mailbox_size_skips_disk_check(self):
+        done = subprocess.CompletedProcess([], 0, " Gmail: banana\n", "")
+        with mock.patch.object(offb.subprocess, "run", return_value=done), \
+                mock.patch.object(offb.shutil, "disk_usage") as du:
+            self.assertTrue(offb.check_gyb_access(U))
+        du.assert_not_called()
+
+    def test_pooled_tenant_mailbox_passes_disk_check(self):
+        """A 3.40 GB mailbox on a 1.78 TB pooled tenant fits 98 GB free."""
+        self.assertTrue(self._quota_check(98))
+
+    def test_mailbox_larger_than_disk_fails(self):
+        self.assertFalse(self._quota_check(1))
+
+    def test_skip_disk_check_never_reads_the_disk(self):
+        done = subprocess.CompletedProcess([], 0, self.GYB_QUOTA, "")
+        with mock.patch.object(offb.subprocess, "run", return_value=done), \
+                mock.patch.object(offb.shutil, "disk_usage") as du:
+            self.assertTrue(offb.check_gyb_access(U, skip_disk_check=True))
+        du.assert_not_called()
+
+    def test_gyb_size_units_and_field_on_one_line(self):
+        """GYB prints '%.2f' plus b/kb/mb/gb/tb, base 1024, lower case."""
+        for text, want in ((" Gmail: 512.00b", 512), (" Gmail: 3.40kb", int(3.40 * 1024)),
+                           (" Gmail: 2048.00tb", int(2048 * 1024 ** 4))):
+            self.assertEqual(offb._parse_gam_size(text, "Gmail"), want)
+        self.assertIsNone(offb._parse_gam_size(" Gmail:\n 7.00gb", "Gmail"))
+        self.assertIsNone(offb._parse_gam_size(" Drive: 6.33gb\n", "Gmail"))
 
     # --- backup-only ---
 

@@ -41,8 +41,8 @@ YOU ASSUME ALL RISK ASSOCIATED WITH THE USE OF THIS SOFTWARE.
 
 Author:       Paul Ogier
 Created:      2023-06-22
-Updated:      2026-11-04
-Version:      5.8.0
+Updated:      2026-12-01
+Version:      5.8.1
 Status:       Production
 Python:       3.8+
 Dependencies: GAM ADV X (GAM7), GYB (optional), rclone (optional)
@@ -153,6 +153,16 @@ Changelog
   2026-05-07 - v4.4.0 - Added startup version check against remote VERSION file (CHECK_FOR_UPDATES toggle, fail-silent); restored author/contact header with Outsource House copyright and three Udemy course links; aligned in-script licence reference with the repo LICENSE (Apache 2.0) and added a plain-English summary emphasising attribution retention.
   2026-05-13 - v4.5.0 - BREAKING: renamed --transfer-to to --all-transfer-to. Added per-phase destination flags (--drive-to, --email-to, --alias-to, --calendar-to, --forward-to) that override the global default; precedence is phase-specific > --all-transfer-to > interactive prompt. Added upfront destination resolution and validation before any phase runs: under --force, any non-skipped phase without a resolvable destination aborts the run with a clear error instead of half-offboarding.
   2026-05-14 - v4.6.0 - Added end-of-run MANUAL ACTION block surfacing admin-console instructions for durable mail capture (alias / recipient address map / group) since GAM cannot configure recipient address map and Gmail-level forwarding stops on suspension/deletion; new --forward-alias-to flag explicitly nominates the successor printed in the block (falls back to --forward-to then --all-transfer-to), no automated change is made. Guide gains a "Mail capture after suspension" section and the order-of-operations list flags forwarding's suspension limitation.
+  2026-12-01 - v5.8.1 - The disk-space check before a GYB backup reads the
+                        mailbox size from GYB's quota output. GAM's
+                        drivesettings `usage` is the whole tenant's total on
+                        a pooled-storage tenant (1.78 TB against a 3.40 GB
+                        mailbox), so the check refused to run. A licence that
+                        automatic licensing keeps assigned ("Auto License
+                        un-assignment is not allowed") is a manual action
+                        naming Billing > License settings and the delete to
+                        run after; the run still exits 1 (seat not freed).
+                        294 tests.
   2026-11-04 - v5.8.0 - A run stopped by Ctrl+C or SIGTERM exits 130 and the
                         summary names the last phase that ran; the run stops
                         between every transfer phase, so an interrupted
@@ -523,7 +533,7 @@ import shutil
 
 # [IMPORTANT] Current local script version. Bumped on each release.
 # Compared against the remote VERSION file to detect updates.
-SCRIPT_VERSION = "5.8.0"
+SCRIPT_VERSION = "5.8.1"
 
 # [OPTIONAL] Check for a newer script version on startup.
 # When True (default), the script makes a single 3-second HTTP request to
@@ -568,9 +578,10 @@ GYB_COMMAND = "gyb"
 # The visible consequence is that the backup is SMALLER than the mailbox size
 # shown in the Admin console, which counts spam and trash. Printing it up front
 # means the run log answers "why is it smaller?" before anyone has to ask.
-# (_estimate_mailbox_bytes reads those same GAM storage fields, so the
-# disk-space preflight over-reserves rather than under-reserves. That is the
-# safe direction; leave it.)
+# (check_gyb_access reads GYB's quota figure, which is believed to count spam
+# and trash too, so the disk-space preflight tends to over-reserve. It does not
+# allow for msg-db.sqlite or per-file slack, so a mailbox within a few percent
+# of free space only gets the 80% warning.)
 SPAM_TRASH_NOTE = (
     "Spam and Trash are excluded by design, so this backup will be smaller "
     "than the mailbox size reported in the Admin console."
@@ -1314,12 +1325,18 @@ def check_gyb_access(user_email: str, skip_disk_check: bool = False,
 
     # A mailbox backup that outgrows the disk dies hours into an
     # overnight run — the one failure class cheaper to catch here
-    # than to resume from. Estimate Gmail bytes from GAM's storage
-    # fields and compare with free space on the backup volume.
+    # than to resume from. Read Gmail bytes from the quota call above
+    # (its per-user " Gmail: 3.40gb" line) and compare with free space
+    # on the backup volume. Not GAM's drivesettings `usage`: on a
+    # pooled-storage tenant that is the whole tenant's total (1.78 TB
+    # against a 3.40 GB mailbox, 2026-12-01).
     # Skipped in restore-only mode: nothing is downloaded there, and
     # a disk that is nearly full BECAUSE the backup is already on it
     # must not block its own restore.
-    est = None if skip_disk_check else _estimate_mailbox_bytes(user_email)
+    est = None if skip_disk_check else _parse_gam_size(output, "Gmail")
+    if est is None and not skip_disk_check:
+        print_warning("Could not read the mailbox size from GYB's quota "
+                      "output; skipping the disk-space check.")
     if est is not None:
         probe = BACKUP_DIRECTORY
         while not probe.exists() and probe.parent != probe:
@@ -1327,7 +1344,7 @@ def check_gyb_access(user_email: str, skip_disk_check: bool = False,
         free = shutil.disk_usage(probe).free
         gb = 1024 ** 3
         print_info(
-            f"Mailbox size (estimated): {est / gb:.1f} GB; free on "
+            f"Mailbox size (GYB quota): {est / gb:.1f} GB; free on "
             f"backup volume: {free / gb:.1f} GB."
         )
         if est > free:
@@ -2808,6 +2825,13 @@ def cleanup_delegates(email: str, dry_run: bool):
 # LICENCE REMOVAL [RECOMMENDED]
 ###############################################################################
 
+# Google words the automatic-licensing refusal of `delete license` two ways:
+#   "...product has auto-assigned feature enabled" (2026-09-14)
+#   "Auto License un-assignment is not allowed." (exit 50, 2026-12-01)
+_AUTO_LICENCE_ERRORS = ["auto-assigned feature",
+                        "auto license un-assignment is not allowed"]
+
+
 def remove_licences(email: str, dry_run: bool,
                     cached_licences: Optional[List[Tuple[str, str]]] = None) -> None:
     """
@@ -2852,7 +2876,8 @@ def remove_licences(email: str, dry_run: bool,
         summary_action(f"Licences listed (dry run): {', '.join(labels)}")
         return
 
-    removed_labels, auto_assigned_labels, failed_labels = [], [], []
+    removed_labels, failed_labels = [], []
+    auto_assigned: List[Tuple[str, str]] = []  # (skuId, label)
     for i, (sku, _) in enumerate(licences):
         lbl = labels[i]
         print_info(f"  [{i + 1}/{len(licences)}] Removing licence: {lbl}")
@@ -2860,10 +2885,11 @@ def remove_licences(email: str, dry_run: bool,
             ["user", email, "delete", "license", sku],
             dry_run=False,
             capture_output=True,
-            non_fatal_patterns=["auto-assigned"]
+            non_fatal_patterns=_AUTO_LICENCE_ERRORS
         )
-        if "auto-assigned" in delete_output.lower():
-            auto_assigned_labels.append(lbl)
+        if any(p in delete_output.lower() for p in _AUTO_LICENCE_ERRORS):
+            logger.info(delete_output)
+            auto_assigned.append((sku, lbl))
         elif ok:
             removed_labels.append(lbl)
         else:
@@ -2872,15 +2898,22 @@ def remove_licences(email: str, dry_run: bool,
     if removed_labels:
         print_success(f"Removed {len(removed_labels)} licence(s): {', '.join(removed_labels)}")
         summary_action(f"Removed {len(removed_labels)} licence(s): {', '.join(removed_labels)}")
-    if auto_assigned_labels:
-        print_warning(
-            f"Licence(s) {', '.join(auto_assigned_labels)} have auto-assignment "
-            f"enabled and cannot be removed via API. Remove manually in Admin "
-            f"Console > Billing > Subscriptions."
-        )
-        summary_warning(
-            f"Licence(s) {', '.join(auto_assigned_labels)} are auto-assigned; "
-            f"manual removal required in Admin Console"
+    if auto_assigned:
+        # GAM has no verb that reads or changes automatic licensing (GAM wiki
+        # Licenses and Cloud-Identity-Policies pages, read 2026-12-01), so the
+        # plan cannot predict this; the fix is in the Admin console. Turning
+        # it off keeps licences already assigned, hence the delete afterwards.
+        names = ", ".join(lbl for _, lbl in auto_assigned)
+        deletes = "; ".join(f"gam user {email} delete license {sku}"
+                            for sku, _ in auto_assigned)
+        print_warning(f"Licence(s) {names} not removed: automatic licensing "
+                      f"covers the user's OU (normally {OFFBOARDING_OU}).")
+        summary_error(
+            f"MANUAL ACTION, seat not freed: {names} still assigned to {email}. "
+            f"Admin console > Billing > License settings, click the user's OU "
+            f"(normally {OFFBOARDING_OU}), Edit on the subscription, select Off, "
+            f"click Override. If it already reads Off, wait a few minutes (the "
+            f"OU move may not have propagated). Then run: {deletes}"
         )
     if failed_labels:
         summary_error(f"Licence removal failed for: {', '.join(failed_labels)}")
@@ -3383,7 +3416,8 @@ _SIZE_UNITS = {"B": 1, "KB": 1024, "MB": 1024 ** 2, "GB": 1024 ** 3,
 
 def _parse_gam_size(output: str, field: str) -> Optional[int]:
     """
-    Read a byte count out of a GAM field that prints a HUMAN-FORMATTED size.
+    Read a byte count out of a GAM or GYB field that prints a HUMAN-FORMATTED
+    size (GYB's quota output prints " Gmail: 3.40gb").
 
     `gam <user> show drivesettings` emits "limit: 329.85 TB", not raw bytes, so
     a digits-only regex reads 329.85 TB as 329 BYTES and every storage
@@ -3391,11 +3425,13 @@ def _parse_gam_size(output: str, field: str) -> Optional[int]:
 
     Anchored to the start of the line so `usage` does not also match
     `usageInDrive` / `usageInDriveTrash`, which follow it in the same output.
+    Spaces and tabs only, never `\\s`: a field may not span lines, and `^\\s*`
+    backtracks quadratically over runs of blank lines.
     Returns None when the field is absent or unparseable; callers skip the
     check rather than guessing.
     """
     m = re.search(
-        rf"^\s*{re.escape(field)}\s*:\s*([\d.]+)\s*([KMGTP]?B)\b",
+        rf"^[ \t]*{re.escape(field)}[ \t]*:[ \t]*([\d.]+)[ \t]*([KMGTP]?B)\b",
         output, re.IGNORECASE | re.MULTILINE,
     )
     if not m:
@@ -3404,28 +3440,6 @@ def _parse_gam_size(output: str, field: str) -> Optional[int]:
         return int(float(m.group(1)) * _SIZE_UNITS[m.group(2).upper()])
     except (ValueError, KeyError):
         return None
-
-
-def _estimate_mailbox_bytes(email: str) -> Optional[int]:
-    """Estimate the user's Gmail storage in bytes from GAM's drivesettings.
-
-    `usage` is the account's total storage; subtracting `usageInDrive` and
-    `usageInDriveTrash` leaves (approximately) Gmail. Used to size a GYB
-    backup before committing a long download to a too-small disk. Returns
-    None when the fields are absent or unparseable; callers skip the check
-    rather than guessing.
-    """
-    ok, out = run_gam(["user", email, "show", "drivesettings"],
-                      dry_run=False, capture_output=True, timeout=60,
-                      suppress_summary_error=True)
-    if not ok:
-        return None
-    usage = _parse_gam_size(out, "usage")
-    in_drive = _parse_gam_size(out, "usageInDrive")
-    in_trash = _parse_gam_size(out, "usageInDriveTrash")
-    if usage is None:
-        return None
-    return max(0, usage - (in_drive or 0) - (in_trash or 0))
 
 
 def check_restore_destination_ready(destination: str, backup_path: Path,
