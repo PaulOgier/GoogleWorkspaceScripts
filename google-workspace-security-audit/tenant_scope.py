@@ -636,7 +636,7 @@ def locate_gam() -> Optional[str]:
 PROGRESS_EVERY = 30   # seconds between GAM progress lines echoed to the console
 
 
-def _echo_progress(pipe, collected: List[str]):
+def _echo_progress(pipe, collected: List[str], last_seen: List[float]):
     """Keep every stderr line, echo one every PROGRESS_EVERY seconds.
 
     A Shared Drive scan can run for hours with nothing on screen, which reads
@@ -648,15 +648,25 @@ def _echo_progress(pipe, collected: List[str]):
     for line in pipe:
         collected.append(line)
         now = time.time()
+        last_seen[0] = time.monotonic()
         if line.strip() and now - last >= PROGRESS_EVERY:
             last = now
             _emit('info', "    " + line.strip()[:120])
     pipe.close()
 
 
+STALL_SECONDS = 900   # a filelist call silent this long is on a dead socket
+
+
 def run_gam(args: List[str], timeout: int = 900,
-            dry_run: bool = False) -> Tuple[int, str, str]:
+            dry_run: bool = False,
+            stall: Optional[int] = None) -> Tuple[int, str, str]:
     """Run one GAM command, shell=False, returning (rc, stdout, stderr).
+
+    With stall set, the command is also killed once stderr has been silent
+    that many seconds: after a network change GAM can wait forever on a dead
+    connection (2026-12-09, a client run: silent from 03:01 until the 4-hour
+    timeout). Only for commands whose progress lines arrive steadily.
 
     stdout is the clean CSV/report payload; every GAM progress line
     ("Getting all...", per-user counters) goes to stderr. Callers must keep
@@ -680,17 +690,29 @@ def run_gam(args: List[str], timeout: int = 900,
             with _live_procs_lock:
                 _live_procs.add(proc)
             collected: List[str] = []
+            started = time.monotonic()
+            last_seen = [started]
             reader = threading.Thread(target=_echo_progress,
-                                      args=(proc.stderr, collected),
+                                      args=(proc.stderr, collected, last_seen),
                                       daemon=True)
             reader.start()
-            timed_out = False
+            kill_reason = None
             try:
-                rc = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                _kill_tree(proc)
-                rc, timed_out = -1, True
-                proc.wait()
+                while True:
+                    try:
+                        rc = proc.wait(timeout=min(10, stall or 10))
+                        break
+                    except subprocess.TimeoutExpired:
+                        now = time.monotonic()
+                        if stall and now - last_seen[0] > stall:
+                            kill_reason = f": no output for {stall}s"
+                        elif now - started > timeout:
+                            kill_reason = f" after {timeout}s"
+                        if kill_reason:
+                            _kill_tree(proc)
+                            rc = -1
+                            proc.wait()
+                            break
             finally:
                 with _live_procs_lock:
                     _live_procs.discard(proc)
@@ -698,8 +720,8 @@ def run_gam(args: List[str], timeout: int = 900,
             out_fh.seek(0)
             out = out_fh.read()
         err = "".join(collected)
-        if timed_out:
-            err = (err + f"\nTimed out after {timeout}s").strip()
+        if kill_reason:
+            err = (err + f"\nTimed out{kill_reason}").strip()
         return rc, out, err
     except FileNotFoundError:
         return -2, "", f"GAM not found at {GAM_PATH}"
@@ -956,11 +978,14 @@ MODULES: List[Dict] = [
          scopes=[SCOPE_DRIVE], timeout=14400),
     # 3600s killed a 58-user tenant's scan with 0 rows (2026-10-01).
     # Applied per drive, not per module. 3600s killed a single large drive
-    # mid-scan on a 660GB drive (2026-08-17) and lost every row for it.
+    # mid-scan on a 660GB drive (2026-08-17) and lost every row for it;
+    # 14400s killed a client's shared-drive folder walk, still progressing, for
+    # two members in a row (2026-12-08). A dead connection is caught by the
+    # stall check instead, so the ceiling can be long.
     dict(key="shareddrive_external",
          title="Shared Drive files shared externally", tier=3,
          args=None, collector="sd_external",
-         scopes=[SCOPE_DRIVE], timeout=14400),
+         scopes=[SCOPE_DRIVE], timeout=43200),
     dict(key="sharedwithme_external",
          title="Files shared in from outside (inbound)", tier=3,
          args=None, collector="swm_external",
@@ -1833,10 +1858,14 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
     attempted: Set[str] = set()
     errors = 0
 
-    def listed(args: List[str]) -> Tuple[bool, str, str]:
-        """One filelist call: (ok, csv text, why it failed)."""
+    def listed(args: List[str], stall: Optional[int] = STALL_SECONDS
+               ) -> Tuple[bool, str, str]:
+        """One filelist call: (ok, csv text, why it failed).
+
+        stall=None for a call that prints nothing while it works (the
+        flagged-files lookup), so the stall kill cannot fire on it."""
         rc, out, err = run_gam(args, timeout=mod.get("timeout", 3600),
-                               dry_run=ctx.args.dry_run)
+                               dry_run=ctx.args.dry_run, stall=stall)
         ctx.stderr_log(mod["key"], err)
         if ctx.args.dry_run:
             return True, "", ""
@@ -1935,7 +1964,8 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
             ok, out, why = listed(
                 ["user", as_user, "print", "filelist",
                  "select", "csvfile", f"{id_file}:id"] + extra
-                + ["fields", "id,name,mimeType,basicpermissions"] + pm)
+                + ["fields", "id,name,mimeType,basicpermissions"] + pm,
+                stall=None if kind == "files" else STALL_SECONDS)
             if not ok:
                 return False, why
             for row in csv.DictReader(io.StringIO(out)):
@@ -1959,10 +1989,12 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
             continue
         # Three members tried per drive, then the grant fallback.
         candidates = [e for _, e in sorted(members.get(drive_id, []))][:3]
-        done = False
+        done, why = False, ""
         for as_user in candidates:
-            done, _ = scan(drive_id, drive_name, as_user)
-            if done:
+            done, why = scan(drive_id, drive_name, as_user)
+            # A drive that ran to the full ceiling would do so again for the
+            # next member; only a stall (dead connection) is worth a retry.
+            if done or "Timed out after" in why:
                 break
         if done:
             continue
@@ -1972,7 +2004,8 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
             # the live membership check below decides: the admin may have
             # been removed since shareddriveacls.csv was read.
             errors += 1
-            failed.append(f"{drive_name} ({drive_id})")
+            failed.append(f"{drive_name} ({drive_id})"
+                          + (f": {why}" if why else ""))
             unscanned.append(f"{drive_name} ({drive_id}) - scan failed")
             continue
         if not ctx.args.grant_temp_access:

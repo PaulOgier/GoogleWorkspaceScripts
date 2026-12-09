@@ -4591,5 +4591,49 @@ change_user_access,boss@example.com,2026-10-02T09:00:00Z,d5,Deck,can_view,x@part
         self.assertTrue(any("domains" in r for r in reasons))
 
 
+
+class TestRunGamStall(unittest.TestCase):
+    """A command silent past `stall` is killed; a chatty one is left alone."""
+
+    def _fake(self, body):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        path = Path(d.name) / "fake_cmd"
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return str(path)
+
+    def _run(self, body, **kw):
+        original = ts.GAM_PATH
+        ts.GAM_PATH = self._fake(body)
+        try:
+            started = time.time()
+            return ts.run_gam(["x"], **kw), time.time() - started
+        finally:
+            ts.GAM_PATH = original
+
+    def test_silent_command_is_killed(self):
+        (rc, _, err), took = self._run("echo Got 1 >&2; sleep 60\n",
+                                       timeout=120, stall=2)
+        self.assertEqual(rc, -1)
+        self.assertIn("Timed out: no output for 2s", err)
+        # Under the reader's 5s join: the sleeping child died with the tree.
+        self.assertLess(took, 6)
+
+    def test_steady_output_is_not_a_stall(self):
+        (rc, out, err), _ = self._run(
+            "for i in 1 2 3 4; do echo Got $i >&2; sleep 1; done; echo id\n",
+            timeout=120, stall=4)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.strip(), "id")
+        self.assertNotIn("Timed out", err)
+
+    def test_overall_timeout_still_applies(self):
+        (rc, _, err), _ = self._run(
+            "while true; do echo Got >&2; sleep 1; done\n", timeout=3, stall=2)
+        self.assertEqual(rc, -1)
+        self.assertIn("Timed out after 3s", err)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
