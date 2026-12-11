@@ -3983,6 +3983,53 @@ class TestSharedDriveScanAsMember(CtxTestCase):
         self.assertEqual(("ok", 1), (status, rows))
         self.assertEqual({"org@example.com"}, {c[1] for c in self.calls})
 
+    def test_stall_is_not_retried_and_note_names_it(self):
+        """2026-12-10: three members stalled on one folder, and the note said
+        no member could list the drive."""
+        stall = "Timed out: no output for 3600s"
+        def fake(args):
+            if "id,name,mimeType,hasaugmentedpermissions" in args:
+                return 0, self.LISTING, ""
+            return -1, "", "Got 1729\n" + stall
+        status, _, note = self.run_with(fake)
+        self.assertEqual({"org@example.com"}, {c[1] for c in self.calls})
+        self.assertEqual("partial", status)
+        self.assertIn(stall, note)
+        self.assertNotIn("grant-temp-access", note)
+        self.ctx.set_module("shareddrive_external", status, 0, note)
+        self.assertTrue(ts._needs_run(
+            self.ctx, ts.MODULE_BY_KEY["shareddrive_external"]))
+
+    def test_timeout_takes_no_grant_and_names_the_ceiling(self):
+        """A ceiling timeout on a non-admin member: no retry, no grant."""
+        self.ctx.args.grant_temp_access = True
+        ceiling = "Timed out after 43200s"
+        status, _, note = self.run_with(lambda args: (-1, "", ceiling))
+        self.assertEqual({"org@example.com"}, {c[1] for c in self.calls})
+        self.assertFalse(any("drivefileacl" in c for c in self.calls))
+        self.assertEqual("partial", status)
+        self.assertIn(ceiling, note)
+        self.assertNotIn("UNSCANNED", note)
+
+    def test_folder_walk_gets_the_walk_stall_limit(self):
+        listing = ("id,name,mimeType,hasAugmentedPermissions\n"
+                   f"F1,dir,{ts.FOLDER_MIME},True\n")
+        stalls = {}
+        original = ts.run_gam
+        def fake(args, **kw):
+            stalls["showparent" in args] = kw.get("stall")
+            if "id,name,mimeType,hasaugmentedpermissions" in args:
+                return 0, listing, ""
+            return 0, "id,name,permission.type\n", ""
+        ts.run_gam = fake
+        try:
+            ts.collect_sd_external(self.ctx,
+                                   ts.MODULE_BY_KEY["shareddrive_external"])
+        finally:
+            ts.run_gam = original
+        self.assertEqual(ts.WALK_STALL_SECONDS, stalls[True])
+        self.assertEqual(ts.STALL_SECONDS, stalls[False])
+
     def test_member_removed_since_acl_read_is_not_an_empty_drive(self):
         """Live on dev, GAM 7.48.20: exit 60 and a header-only CSV."""
         def fake(args):

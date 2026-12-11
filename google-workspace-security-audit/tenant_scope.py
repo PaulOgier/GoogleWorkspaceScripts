@@ -656,6 +656,9 @@ def _echo_progress(pipe, collected: List[str], last_seen: List[float]):
 
 
 STALL_SECONDS = 900   # a filelist call silent this long is on a dead socket
+# gam prints a folder's counts only once that folder is listed: one client
+# folder of 1,729 items was silent for 927-941s (2026-12-08 and 12-10).
+WALK_STALL_SECONDS = 3600
 
 
 def run_gam(args: List[str], timeout: int = 900,
@@ -1823,7 +1826,9 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
     e.g. no Drive licence) does --grant-temp-access apply: the admin is
     added as organizer via admin access, the drive is scanned, and the
     grant is removed again - the one write in the whole script. Without the
-    flag such drives are reported UNSCANNED.
+    flag such drives are reported UNSCANNED. A timeout is not a member
+    problem: the drive is reported FAILED with the reason, no further member
+    or grant is tried, and a resume re-runs it.
     """
     drives = ctx.rows("shareddrives")
     if not drives:
@@ -1965,7 +1970,7 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
                 ["user", as_user, "print", "filelist",
                  "select", "csvfile", f"{id_file}:id"] + extra
                 + ["fields", "id,name,mimeType,basicpermissions"] + pm,
-                stall=None if kind == "files" else STALL_SECONDS)
+                stall=None if kind == "files" else WALK_STALL_SECONDS)
             if not ok:
                 return False, why
             for row in csv.DictReader(io.StringIO(out)):
@@ -1980,6 +1985,13 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
                 rows.append(row)
         return True, ""
 
+    def scan_failed(drive_name: str, drive_id: str, why: str) -> None:
+        """Record a drive no scan finished, with the reason for the note."""
+        nonlocal errors
+        errors += 1
+        failed.append(f"{drive_name} ({drive_id})" + (f": {why}" if why else ""))
+        unscanned.append(f"{drive_name} ({drive_id}) - scan failed")
+
     for drive in drives:
         if shutdown_requested:
             return "error", len(rows), "interrupted"
@@ -1992,21 +2004,19 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
         done, why = False, ""
         for as_user in candidates:
             done, why = scan(drive_id, drive_name, as_user)
-            # A drive that ran to the full ceiling would do so again for the
-            # next member; only a stall (dead connection) is worth a retry.
-            if done or "Timed out after" in why:
+            # A timeout is the drive, not the member: three stall kills on
+            # the same folder cost 7h on a client run (2026-12-10).
+            if done or "Timed out" in why:
                 break
         if done:
             continue
-        if candidates and candidates[0] == admin_lower \
-                and not ctx.args.grant_temp_access:
-            # The admin was a member and still failed. With the grant flag
-            # the live membership check below decides: the admin may have
-            # been removed since shareddriveacls.csv was read.
-            errors += 1
-            failed.append(f"{drive_name} ({drive_id})"
-                          + (f": {why}" if why else ""))
-            unscanned.append(f"{drive_name} ({drive_id}) - scan failed")
+        # A timeout would recur under a temp grant. An admin who was a member
+        # and failed is final too, unless the grant flag is set: then the
+        # live membership check below decides, since the admin may have been
+        # removed since shareddriveacls.csv was read.
+        if "Timed out" in why or (candidates and candidates[0] == admin_lower
+                                  and not ctx.args.grant_temp_access):
+            scan_failed(drive_name, drive_id, why)
             continue
         if not ctx.args.grant_temp_access:
             unscanned.append(f"{drive_name} ({drive_id})")
@@ -2025,11 +2035,9 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
         if member and not ours:
             # Added since shareddriveacls.csv was collected (a resume): the
             # grant's removal would delete the admin's real membership.
-            ok, _ = scan(drive_id, drive_name, ctx.admin)
+            ok, why = scan(drive_id, drive_name, ctx.admin)
             if not ok:
-                errors += 1
-                failed.append(f"{drive_name} ({drive_id})")
-                unscanned.append(f"{drive_name} ({drive_id}) - scan failed")
+                scan_failed(drive_name, drive_id, why)
             continue
         rc, out, err = (0, "", "") if member else run_gam(
             ["user", ctx.admin, "add", "drivefileacl", drive_id,
@@ -2042,11 +2050,9 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
             errors += 1
             continue
         try:
-            ok, _ = scan(drive_id, drive_name, ctx.admin)
+            ok, why = scan(drive_id, drive_name, ctx.admin)
             if not ok:
-                errors += 1
-                failed.append(f"{drive_name} ({drive_id})")
-                unscanned.append(f"{drive_name} ({drive_id}) - scan failed")
+                scan_failed(drive_name, drive_id, why)
         finally:
             # Remove the temporary grant even when the scan itself failed.
             # It is on disk as not removed until the removal succeeds, so a
@@ -2111,8 +2117,8 @@ def collect_sd_external(ctx: RunContext, mod: Dict) -> Tuple[str, int, str]:
             + ", ".join(f"{e['drive']} ({e['id']})" for e in cleanup_failed)
             + f"; remove {ctx.admin} from their members manually")
     # Partial when any drive went unscanned, so the gate holds the report and
-    # the checks do not call Shared Drives clean. A resume re-runs it only on
-    # the UNSCANNED marker in the note (see _needs_run), never for the others.
+    # the checks do not call Shared Drives clean. A resume re-runs it on the
+    # UNSCANNED marker or a "Timed out" reason in the note (see _needs_run).
     status = "partial" if unscanned else ("empty" if not rows else "ok")
     return status, len(rows), note
 
