@@ -19,6 +19,11 @@ from pathlib import Path
 
 import tenant_scope as ts
 
+# A sign-in inside every activity and dormancy window, whatever the date:
+# fixed dates aged past DORMANT_DAYS and failed six tests.
+RECENT = (ts.datetime.now(ts.timezone.utc)
+          - ts.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
 
 def make_args(**overrides):
     base = dict(admin="admin@example.com", output_dir=None, run_dir=None,
@@ -101,16 +106,16 @@ USERS_HEADER = ("primaryEmail,suspended,archived,lastLoginTime,"
 class TestSuperAdminChecks(CtxTestCase):
     def test_single_super_admin_is_critical(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-user@example.com,False,False,2026-08-01T10:00:00Z,True,False,,False,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
+user@example.com,False,False,{RECENT},True,False,,False,False,Business""")
         ids = self.finding_ids(ts.check_super_admin_count(self.ctx))
         self.assertIn("few-super-admins", ids)
 
     def test_partial_user_list_judges_no_counts(self):
         """AUD-27: a timed-out users.csv can miss the second admin."""
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-user@example.com,False,False,2026-08-01T10:00:00Z,False,False,,False,False,Business""",
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
+user@example.com,False,False,{RECENT},False,False,,False,False,Business""",
                        status="partial")
         self.assertEqual([], ts.check_super_admin_count(self.ctx))
         found = ts.check_2sv_enrolment(self.ctx)
@@ -124,38 +129,38 @@ user@example.com,False,False,2026-08-01T10:00:00Z,False,False,,False,False,Busin
 
     def test_two_super_admins_is_clean(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-boss2@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
+boss2@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.assertEqual([], ts.check_super_admin_count(self.ctx))
 
     def test_suspended_admin_does_not_count(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-old@example.com,True,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
+old@example.com,True,False,{RECENT},True,True,,True,False,Business""")
         ids = self.finding_ids(ts.check_super_admin_count(self.ctx))
         self.assertIn("few-super-admins", ids)
 
     def test_admin_without_2sv(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,False,False,,True,False,Business""")
+boss@example.com,False,False,{RECENT},False,False,,True,False,Business""")
         findings = ts.check_admin_2sv(self.ctx)
         self.assertEqual(["admin-no-2sv"], self.finding_ids(findings))
         self.assertEqual("CRITICAL", findings[0].severity)
 
     def test_admin_personal_recovery_email(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,boss@gmail.com,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,boss@gmail.com,True,False,Business""")
         ids = self.finding_ids(ts.check_admin_recovery(self.ctx))
         self.assertIn("admin-personal-recovery", ids)
 
     def test_admin_internal_recovery_email_clean(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,other@example.com,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,other@example.com,True,False,Business""")
         self.assertEqual([], ts.check_admin_recovery(self.ctx))
 
     def test_admin_with_asps(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.write_csv("asps", """User,codeId,name,creationTime
 boss@example.com,1,Old mail app,2025-01-01T00:00:00Z""")
         ids = self.finding_ids(ts.check_admin_asps(self.ctx))
@@ -163,7 +168,7 @@ boss@example.com,1,Old mail app,2025-01-01T00:00:00Z""")
 
     def test_non_admin_asps_clean(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.write_csv("asps", """User,codeId,name,creationTime
 user@example.com,1,Old mail app,2025-01-01T00:00:00Z""")
         self.assertEqual([], ts.check_admin_asps(self.ctx))
@@ -172,7 +177,7 @@ user@example.com,1,Old mail app,2025-01-01T00:00:00Z""")
         """GAM emits one `user,0` row per user when nobody holds an ASP;
         counting rows flagged every account in a clean tenant (2026-08-17)."""
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.write_csv("asps", """User,asps
 boss@example.com,0
 user@example.com,0""")
@@ -183,10 +188,10 @@ user@example.com,0""")
         # Dev shape: counts of 0 and 10. other@ is a super admin with no
         # backupcodes row, so it was not read and must not count as zero.
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-boss2@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-other@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-user@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
+boss2@example.com,False,False,{RECENT},True,True,,True,False,Business
+other@example.com,False,False,{RECENT},True,True,,True,False,Business
+user@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.write_csv("backupcodes", """User,verificationCodesCount
 boss@example.com,0
 boss2@example.com,10
@@ -198,8 +203,8 @@ user@example.com,0""")
 
     def test_licensed_super_admin_info_cloud_identity_ignored(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business Standard
-break@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Cloud Identity Free""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business Standard
+break@example.com,False,False,{RECENT},True,True,,True,False,Cloud Identity Free""")
         findings = ts.check_licensed_super_admins(self.ctx)
         self.assertEqual(["licensed-super-admins"], self.finding_ids(findings))
         self.assertEqual(["boss@example.com"],
@@ -207,7 +212,7 @@ break@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Cloud I
 
     def test_nonzero_count_row_counts_as_asp(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.write_csv("asps", """User,asps
 boss@example.com,2""")
         ids = self.finding_ids(ts.check_admin_asps(self.ctx))
@@ -390,7 +395,7 @@ sd2,Healthy Drive,alive@example.com""")
         self.write_csv("users", f"""{USERS_HEADER}
 gone@example.com,True,False,2026-01-01T10:00:00Z,True,True,,False,False,Business
 old@example.com,False,True,2026-01-01T10:00:00Z,True,True,,False,False,Business
-alive@example.com,False,False,2026-10-01T10:00:00Z,True,True,,False,False,Business""")
+alive@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.write_csv("shareddriveorganizers", """id,name,organizers
 sd1,Leaver Drive,gone@example.com old@example.com
 sd2,Healthy Drive,alive@example.com
@@ -528,7 +533,7 @@ safe@example.com,Safe,3,INVITED_CAN_JOIN,false,ALL_MEMBERS_CAN_POST,ALL_MEMBERS_
     def test_members_external_ownerless_and_suspended_owner(self):
         self.write_csv("users", f"""{USERS_HEADER}
 gone@example.com,True,False,2026-01-01T10:00:00Z,True,True,,False,False,Business
-here@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business""")
+here@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.write_csv("groups", f"""{self.GROUPS_HEADER}
 a@example.com,A,3,INVITED_CAN_JOIN,true,ALL_MEMBERS_CAN_POST
 b@example.com,B,1,INVITED_CAN_JOIN,false,ALL_MEMBERS_CAN_POST
@@ -615,16 +620,16 @@ new@example.com,False,False,,False,False,,True,False,Business,,{recent},/,""")
 
     def test_admin_enrolled_but_not_enforced(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,False,,True,False,Business
-boss2@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-boss3@example.com,False,False,2026-08-01T10:00:00Z,False,False,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,False,,True,False,Business
+boss2@example.com,False,False,{RECENT},True,True,,True,False,Business
+boss3@example.com,False,False,{RECENT},False,False,,True,False,Business""")
         findings = ts.check_admin_2sv_enforced(self.ctx)
         self.assertEqual([{"Super admin": "boss@example.com"}],
                          findings[0].evidence)
 
     def test_admin_recovery_phone_masked(self):
         self.write_csv("users", f"""{self.HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business,,2020-01-01T00:00:00Z,/,+27821234567""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business,,2020-01-01T00:00:00Z,/,+27821234567""")
         findings = ts.check_admin_recovery(self.ctx)
         self.assertEqual(["admin-personal-recovery"], self.finding_ids(findings))
         self.assertEqual("...4567", findings[0].evidence[0]["Recovery phone"])
@@ -632,8 +637,8 @@ boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
 
     def test_root_ou_users_only_when_other_ous_exist(self):
         self.write_csv("users", f"""{self.HEADER}
-root@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business,,2020-01-01T00:00:00Z,/,
-staff@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business,,2020-01-01T00:00:00Z,/Staff,""")
+root@example.com,False,False,{RECENT},True,True,,False,False,Business,,2020-01-01T00:00:00Z,/,
+staff@example.com,False,False,{RECENT},True,True,,False,False,Business,,2020-01-01T00:00:00Z,/Staff,""")
         self.write_csv("orgs", "orgUnitPath,orgUnitId,name,parentOrgUnitId")
         self.assertEqual([], ts.check_root_ou_users(self.ctx))
         self.write_csv("orgs", """orgUnitPath,orgUnitId,name,parentOrgUnitId
@@ -644,10 +649,10 @@ staff@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Busine
 
     def test_weak_passwords_from_usage_report_live_users_only(self):
         self.write_csv("users", f"""{USERS_HEADER}
-weak@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business
-short@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business
-gone@example.com,True,False,2026-08-01T10:00:00Z,True,True,,False,False,Business
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+weak@example.com,False,False,{RECENT},True,True,,False,False,Business
+short@example.com,False,False,{RECENT},True,True,,False,False,Business
+gone@example.com,True,False,{RECENT},True,True,,False,False,Business
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.write_csv("report_users", """email,date,accounts:password_strength,accounts:password_length_compliance,accounts:num_security_keys,accounts:num_passkeys_enrolled
 weak@example.com,2026-08-13,WEAK,COMPLIANT,0,0
 short@example.com,2026-08-13,STRONG,NON_COMPLIANT,0,0
@@ -667,9 +672,9 @@ never@example.com,2026-08-13,UNKNOWN,UNKNOWN,0,0""")
 
     def test_admin_with_only_codes_is_not_phish_resistant(self):
         self.write_csv("users", f"""{USERS_HEADER}
-app@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-key@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business
-no2sv@example.com,False,False,2026-08-01T10:00:00Z,False,False,,True,False,Business""")
+app@example.com,False,False,{RECENT},True,True,,True,False,Business
+key@example.com,False,False,{RECENT},True,True,,True,False,Business
+no2sv@example.com,False,False,{RECENT},False,False,,True,False,Business""")
         self.write_csv("report_users", """email,accounts:num_security_keys,accounts:num_passkeys_enrolled
 app@example.com,0,0
 key@example.com,1,0
@@ -713,15 +718,15 @@ a@example.com,s1,Intranet""")
 class TestAccountHygieneChecks(CtxTestCase):
     def test_2sv_enrolment_percentage(self):
         self.write_csv("users", f"""{USERS_HEADER}
-a@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business
-b@example.com,False,False,2026-08-01T10:00:00Z,False,False,,False,False,Business""")
+a@example.com,False,False,{RECENT},True,True,,False,False,Business
+b@example.com,False,False,{RECENT},False,False,,False,False,Business""")
         findings = ts.check_2sv_enrolment(self.ctx)
         self.assertEqual(["2sv-enrolment"], self.finding_ids(findings))
         self.assertIn("50%", findings[0].title)
 
     def test_full_2sv_clean(self):
         self.write_csv("users", f"""{USERS_HEADER}
-a@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business""")
+a@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.assertEqual([], ts.check_2sv_enrolment(self.ctx))
 
     def test_pop_imap_enabled(self):
@@ -737,7 +742,7 @@ a@example.com,False""")
 old@example.com,False,False,2024-01-01T10:00:00Z,True,True,,False,False,Business
 never@example.com,False,False,Never,True,True,,False,False,Business
 epoch@example.com,False,False,1970-01-01T00:00:00.000Z,True,True,,False,False,Business
-fresh@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,False,Business
+fresh@example.com,False,False,{RECENT},True,True,,False,False,Business
 unlicensed@example.com,False,False,Never,True,True,,False,False,""")
         findings = ts.check_dormant_accounts(self.ctx)
         by_id = {f.fid: f for f in findings}
@@ -750,7 +755,7 @@ unlicensed@example.com,False,False,Never,True,True,,False,False,""")
 
     def test_dormant_admin_is_high_even_unlicensed(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-14T10:00:00Z,True,True,,True,False,Business
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
 oldadmin@example.com,False,False,2024-01-01T10:00:00Z,True,True,,False,True,""")
         findings = ts.check_dormant_accounts(self.ctx)
         self.assertEqual(["dormant-admin"], self.finding_ids(findings))
@@ -781,8 +786,8 @@ done@example.com,ACCEPTED,2026-08-01T00:00:00Z""")
 class TestDelegationChecks(CtxTestCase):
     def test_admin_mailbox_delegate_is_high_and_map_emitted(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-14T10:00:00Z,True,True,,True,False,Business
-pa@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
+pa@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.write_csv("delegates", """User,delegateAddress,delegationStatus
 boss@example.com,pa@example.com,ACCEPTED""")
         findings = ts.check_mailbox_delegation(self.ctx)
@@ -793,8 +798,8 @@ boss@example.com,pa@example.com,ACCEPTED""")
 
     def test_suspended_delegate_is_medium(self):
         self.write_csv("users", f"""{USERS_HEADER}
-owner@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,False,Business
-gone@example.com,True,False,2026-08-14T10:00:00Z,True,True,,False,False,Business""")
+owner@example.com,False,False,{RECENT},True,True,,False,False,Business
+gone@example.com,True,False,{RECENT},True,True,,False,False,Business""")
         self.write_csv("delegates", """User,delegateAddress,delegationStatus
 owner@example.com,gone@example.com,ACCEPTED""")
         findings = ts.check_mailbox_delegation(self.ctx)
@@ -806,8 +811,8 @@ owner@example.com,gone@example.com,ACCEPTED""")
 
     def test_delegated_admin_mailbox_also_high(self):
         self.write_csv("users", f"""{USERS_HEADER}
-helpdesk@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,True,Business
-pa@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,False,Business""")
+helpdesk@example.com,False,False,{RECENT},True,True,,False,True,Business
+pa@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.write_csv("delegates", """User,delegateAddress,delegationStatus
 helpdesk@example.com,pa@example.com,ACCEPTED""")
         findings = ts.check_mailbox_delegation(self.ctx)
@@ -819,8 +824,8 @@ helpdesk@example.com,pa@example.com,ACCEPTED""")
 
     def test_plain_delegation_only_info(self):
         self.write_csv("users", f"""{USERS_HEADER}
-owner@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,False,Business
-pa@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,False,Business""")
+owner@example.com,False,False,{RECENT},True,True,,False,False,Business
+pa@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.write_csv("delegates", """User,delegateAddress,delegationStatus
 owner@example.com,pa@example.com,ACCEPTED""")
         self.assertEqual(["delegation-map"],
@@ -831,8 +836,8 @@ class TestAtRiskComposite(CtxTestCase):
     def test_two_factors_flagged_one_not(self):
         # risky: no 2SV + personal recovery. clean: 2SV on, no other factor.
         self.write_csv("users", f"""{USERS_HEADER}
-risky@example.com,False,False,2026-08-14T10:00:00Z,False,False,risky@gmail.com,False,False,Business
-clean@example.com,False,False,2026-08-14T10:00:00Z,True,True,it@example.com,False,False,Business""")
+risky@example.com,False,False,{RECENT},False,False,risky@gmail.com,False,False,Business
+clean@example.com,False,False,{RECENT},True,True,it@example.com,False,False,Business""")
         findings = ts.check_at_risk_accounts(self.ctx)
         self.assertEqual(["at-risk-accounts"], self.finding_ids(findings))
         self.assertEqual("MEDIUM", findings[0].severity)
@@ -844,8 +849,8 @@ clean@example.com,False,False,2026-08-14T10:00:00Z,True,True,it@example.com,Fals
         # not itself a factor (the admin-no-2sv CRITICAL already names them),
         # so an admin with one weakness is not listed.
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-14T10:00:00Z,False,False,boss@gmail.com,True,False,Business
-boss2@example.com,False,False,2026-08-14T10:00:00Z,False,False,it@example.com,True,False,Business""")
+boss@example.com,False,False,{RECENT},False,False,boss@gmail.com,True,False,Business
+boss2@example.com,False,False,{RECENT},False,False,it@example.com,True,False,Business""")
         findings = ts.check_at_risk_accounts(self.ctx)
         self.assertEqual("HIGH", findings[0].severity)
         self.assertEqual(["boss@example.com"],
@@ -854,7 +859,7 @@ boss2@example.com,False,False,2026-08-14T10:00:00Z,False,False,it@example.com,Tr
 
     def test_asps_and_risky_token_count_as_factors(self):
         self.write_csv("users", f"""{USERS_HEADER}
-u@example.com,False,False,2026-08-14T10:00:00Z,True,True,it@example.com,False,False,Business""")
+u@example.com,False,False,{RECENT},True,True,it@example.com,False,False,Business""")
         self.write_csv("asps", """User,codeId,name,creationTime
 u@example.com,1,Old mail app,2025-01-01T00:00:00Z""")
         self.write_csv("tokens", """user,clientId,displayText,scopes
@@ -866,7 +871,7 @@ u@example.com,c1,Got Your Back,https://mail.google.com/ openid""")
 
     def test_single_factor_clean(self):
         self.write_csv("users", f"""{USERS_HEADER}
-u@example.com,False,False,2026-08-14T10:00:00Z,False,False,it@example.com,False,False,Business""")
+u@example.com,False,False,{RECENT},False,False,it@example.com,False,False,Business""")
         self.assertEqual([], ts.check_at_risk_accounts(self.ctx))
 
 
@@ -914,7 +919,7 @@ mix@example.com,False,False,Never,True,True,,False,False,Cloud Identity Google W
 
     def test_no_suspended_users_no_findings(self):
         self.write_csv("users", f"""{USERS_HEADER}
-here@example.com,False,False,2026-08-14T10:00:00Z,True,True,,False,False,Business""")
+here@example.com,False,False,{RECENT},True,True,,False,False,Business""")
         self.assertEqual([], ts.check_suspended_holding_data(self.ctx))
 
 
@@ -1702,7 +1707,7 @@ ADMINS_HEADER = ("roleAssignmentId,roleId,role,assignedTo,assignedToUser,"
 class TestAdminRoles(CtxTestCase):
     def test_suspended_holder_high_and_unresolved_medium(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-14T10:00:00Z,True,True,,True,False,Business
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business
 gone@example.com,True,False,2024-01-01T10:00:00Z,True,True,,False,True,Business""")
         self.write_csv("admins", f"""{ADMINS_HEADER}
 1,r1,_SEED_ADMIN_ROLE,111,boss@example.com,,,False,CUSTOMER,,
@@ -1722,7 +1727,7 @@ gone@example.com,True,False,2024-01-01T10:00:00Z,True,True,,False,True,Business"
         self.assertEqual(3, by_id["admin-role-map"].count)
 
     def test_sprawl_flagged_above_threshold(self):
-        users = [f"u{i}@example.com,False,False,2026-08-14T10:00:00Z,"
+        users = [f"u{i}@example.com,False,False,{RECENT},"
                  "True,True,,False,False,Business" for i in range(10)]
         self.write_csv("users", USERS_HEADER + "\n" + "\n".join(users))
         admins = [f"{i},r1,ROLE,{i},u{i}@example.com,,,False,CUSTOMER,,"
@@ -1735,7 +1740,7 @@ gone@example.com,True,False,2024-01-01T10:00:00Z,True,True,,False,True,Business"
     def test_small_tenant_sprawl_not_scored(self):
         # 3 admins of 7 users is normal for a small shop; the sprawl score
         # only applies from ADMIN_SPRAWL_MIN_USERS up.
-        users = [f"u{i}@example.com,False,False,2026-08-14T10:00:00Z,"
+        users = [f"u{i}@example.com,False,False,{RECENT},"
                  "True,True,,False,False,Business" for i in range(7)]
         self.write_csv("users", USERS_HEADER + "\n" + "\n".join(users))
         admins = [f"{i},r1,ROLE,{i},u{i}@example.com,,,False,CUSTOMER,,"
@@ -1747,7 +1752,7 @@ gone@example.com,True,False,2024-01-01T10:00:00Z,True,True,,False,True,Business"
 
     def test_ou_scoped_role_shows_ou(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-14T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.write_csv("admins", f"""{ADMINS_HEADER}
 1,r1,HELPDESK,111,boss@example.com,,,False,ORG_UNIT,id:o1,/Sales""")
         by_id = {f.fid: f for f in ts.check_admin_roles(self.ctx)}
@@ -2101,7 +2106,7 @@ u@example.com,True,x@example.com""")
         self.assertIn("Checked and clean", html)
         self.assertIn(ts.CHECK_TITLES["check_external_forwarding"], html)
 
-    ADMIN_ROW = ("boss@example.com,False,False,2026-08-01T10:00:00Z,True,"
+    ADMIN_ROW = (f"boss@example.com,False,False,{RECENT},True,"
                  "True,,True,False,Business")
 
     def test_clean_needs_every_module_the_check_read(self):
@@ -2143,7 +2148,7 @@ u@example.com,STRONG,COMPLIANT""")
 
     def test_findings_sorted_by_severity_in_run_checks(self):
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,False,False,,True,False,Business""")
+boss@example.com,False,False,{RECENT},False,False,,True,False,Business""")
         findings = ts.run_checks(self.ctx)
         severities = [f.severity for f in findings]
         self.assertEqual(severities,
@@ -2928,9 +2933,9 @@ class TestRunGamStreaming(unittest.TestCase):
 
 class TestUserScanArgs(CtxTestCase):
     SCAN_USERS = f"""{USERS_HEADER}
-live@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Business
+live@example.com,False,False,{RECENT},True,True,,False,False,Business
 never@example.com,False,False,Never,True,True,,False,False,Business
-gone@example.com,True,False,2026-08-01T10:00:00Z,True,True,,False,False,Business"""
+gone@example.com,True,False,{RECENT},True,True,,False,False,Business"""
 
     def setUp(self):
         super().setUp()
@@ -3022,7 +3027,12 @@ class TestModuleTimeout(CtxTestCase):
 
 class TestOpenReport(unittest.TestCase):
     def setUp(self):
+        from unittest import mock
         self.opened = []
+        # A display, or open_report takes its headless branch on Linux over ssh.
+        env = mock.patch.dict(os.environ, {"DISPLAY": ":0"})
+        env.start()
+        self.addCleanup(env.stop)
         self.original = ts.webbrowser.open
         ts.webbrowser.open = lambda url: self.opened.append(url) or True
 
@@ -3187,7 +3197,7 @@ a@example.com,101031,Google Workspace for Education,1010070001,Google Workspace 
     def test_orphaned_courses_deleted_and_suspended_owner(self):
         self.write_csv("users", f"""{USERS_HEADER}
 gone@example.com,True,False,2026-01-01T10:00:00Z,True,True,,False,False,Edu
-here@example.com,False,False,2026-08-01T10:00:00Z,True,True,,False,False,Edu""")
+here@example.com,False,False,{RECENT},True,True,,False,False,Edu""")
         self.write_csv("courses", f"""{self.COURSES}
 1,Maths,ACTIVE,here@example.com,1
 2,Leaver,ACTIVE,gone@example.com,2
@@ -4243,7 +4253,7 @@ class TestLicenceWasteGating(CtxTestCase):
 class TestAtRiskAdminRecovery(CtxTestCase):
     def test_admin_without_recovery_email_is_not_scored_for_it(self):
         self.write_csv("users", USERS_HEADER + "\n"
-                       "boss@example.com,False,False,2026-08-30T10:00:00Z,"
+                       f"boss@example.com,False,False,{RECENT},"
                        "True,True,,True,False,Business")
         # Admin role alone is one factor; "no recovery email" must not be
         # the second, or following check_admin_recovery's advice flags you.
@@ -4256,7 +4266,7 @@ class TestAtRiskRecoveryFactor(CtxTestCase):
 
     def test_missing_recovery_email_is_not_a_factor(self):
         self.write_csv("users", USERS_HEADER + "\n"
-                       "u@example.com,False,False,2026-09-30T10:00:00Z,"
+                       f"u@example.com,False,False,{RECENT},"
                        "True,True,,False,False,Business")
         self.write_csv("tokens", self.TOKENS)
         # Risky app alone is one factor; no recovery email must not be the
@@ -4265,7 +4275,7 @@ class TestAtRiskRecoveryFactor(CtxTestCase):
 
     def test_personal_recovery_email_still_counts(self):
         self.write_csv("users", USERS_HEADER + "\n"
-                       "u@example.com,False,False,2026-09-30T10:00:00Z,"
+                       f"u@example.com,False,False,{RECENT},"
                        "True,True,me@gmail.com,False,False,Business")
         self.write_csv("tokens", self.TOKENS)
         findings = ts.check_at_risk_accounts(self.ctx)
@@ -4348,6 +4358,51 @@ class TestManifestAtomicSave(CtxTestCase):
                           .read_text(encoding="utf-8"))["meta"]
         self.assertEqual("C_A", meta["customer_id"])
 
+    def test_locked_manifest_is_retried(self):
+        """Issue #29: Windows denies the swap while a scanner holds the file."""
+        from unittest import mock
+        real = os.replace
+        calls = []
+
+        def locked_twice(src, dst):
+            calls.append(src)
+            if len(calls) <= 2:
+                raise PermissionError(5, "Access is denied")
+            real(src, dst)
+        with mock.patch.object(ts.os, "replace", locked_twice), \
+                mock.patch.object(ts.time, "sleep") as slept:
+            self.ctx.manifest["meta"]["user_count"] = 7
+            self.ctx.save()
+        self.assertEqual(3, len(calls))
+        self.assertEqual(2, slept.call_count)
+        meta = json.loads((self.run_dir / "manifest.json")
+                          .read_text(encoding="utf-8"))["meta"]
+        self.assertEqual(7, meta["user_count"])
+
+    def test_lasting_denial_still_raises(self):
+        """A real permission fault surfaces after the retries."""
+        from unittest import mock
+
+        def denied(src, dst):
+            raise PermissionError(5, "Access is denied")
+        with mock.patch.object(ts.os, "replace", denied), \
+                mock.patch.object(ts.time, "sleep") as slept:
+            with self.assertRaises(PermissionError):
+                self.ctx.save()
+        self.assertEqual(9, slept.call_count)
+
+    def test_other_os_errors_are_not_retried(self):
+        """A full disk is not a lock: no waiting before it surfaces."""
+        from unittest import mock
+
+        def full(src, dst):
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(ts.os, "replace", full), \
+                mock.patch.object(ts.time, "sleep") as slept:
+            with self.assertRaises(OSError):
+                self.ctx.save()
+        self.assertEqual(0, slept.call_count)
+
 
 class TestBomCsv(CtxTestCase):
     def test_bom_header_keeps_the_user_list(self):
@@ -4392,6 +4447,7 @@ class TestPrintStyle(unittest.TestCase):
         self.assertIn("print-color-adjust:exact", block)
 
 
+@unittest.skipIf(os.name == "nt", "fakes Linux; patching os.name breaks Path on Windows")
 class TestOpenReportHeadless(unittest.TestCase):
     def test_no_display_on_linux_does_not_launch_a_browser(self):
         """AUD-26: a console browser would block the run until quit."""
@@ -4471,7 +4527,7 @@ class TestPasskeyColumnMissing(CtxTestCase):
     def test_missing_passkey_column_is_not_zero(self):
         """AUD-32: a column the report lacks must not count as 0 passkeys."""
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,True,True,,True,False,Business""")
+boss@example.com,False,False,{RECENT},True,True,,True,False,Business""")
         self.write_csv("report_users", """email,accounts:num_security_keys
 boss@example.com,0""")
         found = {f.fid: f for f in ts.check_admin_second_factors(self.ctx)}
@@ -4576,7 +4632,7 @@ class TestEmptyInternalDomains(CtxTestCase):
     def setUp(self):
         super().setUp()
         self.write_csv("users", f"""{USERS_HEADER}
-boss@example.com,False,False,2026-08-01T10:00:00Z,False,False,boss@gmail.com,True,False,Business""")
+boss@example.com,False,False,{RECENT},False,False,boss@gmail.com,True,False,Business""")
         self.write_csv("forwards", """User,forwardEnabled,forwardTo,disposition
 boss@example.com,True,rival@gmail.com,archive""")
         self.write_csv("filters", """User,id,from,subject,query,label,trash,archive,markread,forward
@@ -4642,26 +4698,24 @@ change_user_access,boss@example.com,2026-10-02T09:00:00Z,d5,Deck,can_view,x@part
 class TestRunGamStall(unittest.TestCase):
     """A command silent past `stall` is killed; a chatty one is left alone."""
 
-    def _fake(self, body):
+    def _run(self, body, **kw):
+        # A Python fake run by sys.executable, so the test also runs on Windows.
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        path = Path(d.name) / "fake_cmd"
-        path.write_text("#!/bin/sh\n" + body)
-        path.chmod(0o755)
-        return str(path)
-
-    def _run(self, body, **kw):
+        script = Path(d.name) / "fake_gam.py"
+        script.write_text("import sys, time\n" + body, encoding="utf-8")
         original = ts.GAM_PATH
-        ts.GAM_PATH = self._fake(body)
+        ts.GAM_PATH = sys.executable
         try:
             started = time.time()
-            return ts.run_gam(["x"], **kw), time.time() - started
+            return ts.run_gam([str(script)], **kw), time.time() - started
         finally:
             ts.GAM_PATH = original
 
     def test_silent_command_is_killed(self):
-        (rc, _, err), took = self._run("echo Got 1 >&2; sleep 60\n",
-                                       timeout=120, stall=2)
+        (rc, _, err), took = self._run(
+            "print('Got 1', file=sys.stderr, flush=True)\ntime.sleep(60)\n",
+            timeout=120, stall=2)
         self.assertEqual(rc, -1)
         self.assertIn("Timed out: no output for 2s", err)
         # Under the reader's 5s join: the sleeping child died with the tree.
@@ -4669,15 +4723,22 @@ class TestRunGamStall(unittest.TestCase):
 
     def test_steady_output_is_not_a_stall(self):
         (rc, out, err), _ = self._run(
-            "for i in 1 2 3 4; do echo Got $i >&2; sleep 1; done; echo id\n",
+            "for i in range(4):\n"
+            "    print('Got', i, file=sys.stderr, flush=True)\n"
+            "    time.sleep(1)\n"
+            "print('id')\n",
             timeout=120, stall=4)
         self.assertEqual(rc, 0)
         self.assertEqual(out.strip(), "id")
         self.assertNotIn("Timed out", err)
 
     def test_overall_timeout_still_applies(self):
+        # stall well above the 1s output gap, so only the overall limit fires.
         (rc, _, err), _ = self._run(
-            "while true; do echo Got >&2; sleep 1; done\n", timeout=3, stall=2)
+            "while True:\n"
+            "    print('Got', file=sys.stderr, flush=True)\n"
+            "    time.sleep(1)\n",
+            timeout=3, stall=10)
         self.assertEqual(rc, -1)
         self.assertIn("Timed out after 3s", err)
 

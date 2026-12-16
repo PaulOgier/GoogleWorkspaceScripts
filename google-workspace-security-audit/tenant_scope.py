@@ -48,8 +48,8 @@ YOU ASSUME ALL RISK ASSOCIATED WITH THE USE OF THIS SOFTWARE.
 
 Author:       Paul Ogier
 Created:      2026-08-15
-Updated:      2026-11-04
-Version:      1.8.0
+Updated:      2026-12-16
+Version:      1.8.1
 Status:       Production
 Python:       3.9+
 Dependencies: GAM ADV X (GAM7) only. Stdlib only on the Python side.
@@ -125,6 +125,15 @@ Notes that matter when reading results:
     in the report where they apply.
 
 Changelog
+  2026-12-16 - v1.8.1 - A Shared Drive scan call that prints nothing for
+                        15 minutes (1 hour during the folder walk) is
+                        killed, and the per-call limit rises from 4 to
+                        12 hours. A drive that times out is reported as
+                        FAILED with its reason, and a resume scans it
+                        again. On Windows, saving manifest.json waits up
+                        to about 9 seconds while another program holds
+                        the file open, instead of stopping the run
+                        (issue #29).
   2026-11-04 - v1.8.0 - Fixes from a full review. External sharing is never
                         judged without the tenant's domain list. A check that
                         raises no longer turns last run's findings into
@@ -321,7 +330,7 @@ csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 # CONFIGURATION
 ###############################################################################
 
-SCRIPT_VERSION = "1.8.0"
+SCRIPT_VERSION = "1.8.1"
 
 # [OPTIONAL] Startup check against the remote VERSION file. Fail-silent.
 CHECK_FOR_UPDATES = True
@@ -1130,7 +1139,17 @@ class RunContext:
         # the customer ID the other-customer refusal depends on).
         tmp = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
         tmp.write_text(json.dumps(self.manifest, indent=2), encoding="utf-8")
-        os.replace(tmp, self.manifest_path)
+        # Windows refuses the swap (WinError 5) while another process, such
+        # as antivirus or the search indexer, still has the manifest just
+        # written open; it lets go within seconds, so retry before failing.
+        for attempt in range(1, 11):
+            try:
+                os.replace(tmp, self.manifest_path)
+                return
+            except PermissionError:
+                if attempt == 10:
+                    raise
+                time.sleep(0.2 * attempt)
 
     def module_status(self, key: str) -> str:
         return self.manifest["modules"].get(key, {}).get("status", "")
