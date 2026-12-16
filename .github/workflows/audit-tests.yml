@@ -1,0 +1,35 @@
+name: security audit tests
+
+on:
+  push:
+    paths:
+      - "google-workspace-security-audit/**"
+      - ".github/workflows/audit-tests.yml"
+  pull_request:
+    paths:
+      - "google-workspace-security-audit/**"
+      - ".github/workflows/audit-tests.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    # Six tests rotted on main unnoticed because nothing ran this suite.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+        python: ["3.9", "3.x"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: google-workspace-security-audit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests (offline, stdlib only, no gam)
+        run: python -m unittest test_tenant_scope
