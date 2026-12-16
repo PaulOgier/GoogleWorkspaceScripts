@@ -53,7 +53,7 @@ Read the **VERDICT** line first. It is the worst thing the checker found anywher
 | CHANGES | Creates, updates, suspends, moves or shares something | Read every CHANGES line before running |
 | DESTRUCTIVE | Deletes, wipes, purges, trashes or removes something, or erases files on your computer | Stop. Be sure you want every DESTRUCTIVE line |
 | CANNOT TELL | Something is only decided when the script runs, or no gam command was visible | Treat it as dangerous until someone checks it |
-| SUSPICIOUS | Reads GAM's credential files and can send data out, or runs hidden or downloaded code | Do not run it |
+| SUSPICIOUS | Reads GAM's credential files and can send data out, sends gam output or a file gam wrote off the computer (curl, scp, mail, Invoke-WebRequest), or runs hidden or downloaded code | Do not run it |
 
 Lines marked **SECURITY** weaken account protection or widen access (turning off 2-Step Verification, forwarding mail, adding delegates or admins, sharing files). They are listed whatever their level.
 
@@ -205,7 +205,7 @@ In paste mode the checker also tidies what you pasted, and tells you when it doe
 - **Placeholders read as CANNOT TELL.** A command copied from documentation with `<GOOGLE SHEET ID>` or `<UserTypeEntity>` still in it cannot be judged.
 - **It says what a script would do, not whether it works.** A command GAM7 would reject can still get a verdict when its verb is valid. A green READ-ONLY is not a syntax check: `gam info cros crosquery "id:X"` reads as READ-ONLY although GAM7 rejects it, because `crosquery` is an entity word that belongs before the verb, not after `info cros`. Check the grammar in GAM's own wiki before you run something you have not run before.
 - **Python that calls Google's APIs directly** (`googleapiclient`) without gam is not analysed.
-- **The command tables go out of date.** They are built from GAM's own source (GAM7 7.48.20, GAMADV-XTD3 7.06.04, legacy GAM 6.58). A command they do not know is CANNOT TELL. A new safety switch added to a command GAM already had is not picked up automatically.
+- **The command tables go out of date.** They are built from GAM's own source (GAM7 7.50.00, GAMADV-XTD3 7.06.04, legacy GAM 6.58). A command they do not know is CANNOT TELL. A new safety switch added to a command GAM already had is not picked up automatically.
 
 A command written for GAMADV-XTD3 or legacy GAM that GAM7 no longer accepts is named as such, because it will stop with an error on GAM7.
 
@@ -270,7 +270,7 @@ Everything except `gamcheck.py` and `verbs/` lives in `developers/`. Run these f
 ```
 python3 developers/test_gamcheck.py                        # fixtures, GAM gates, trigger-word attacks, verb coverage
 python3 developers/real-world/score.py gamcheck.py         # hand-labelled real commands; fails on any under-warning (corpora are not shipped: build one with fetch_group_corpus.py and label it)
-python3 developers/real-world/blind-adversarial-2026-09-13/blind_run.py gamcheck.py   # 178 hostile commands with expected levels from GAM source
+python3 developers/real-world/blind-adversarial-2026-09-13/blind_run.py gamcheck.py   # 187 hostile commands with expected levels from GAM source
 git clone --depth 1 https://github.com/GAM-team/GAM.git
 python3 developers/build_verb_table.py GAM/src/gam > verbs/gam7.json   # after a GAM release
 git clone --depth 1 https://github.com/GAM-team/GAM.wiki.git

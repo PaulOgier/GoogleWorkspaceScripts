@@ -38,8 +38,8 @@ YOU ASSUME ALL RISK ASSOCIATED WITH THE USE OF THIS SOFTWARE.
 
 Author:       Paul Ogier
 Created:      2026-09-13
-Updated:      2026-11-04
-Version:      0.4.8
+Updated:      2026-12-17
+Version:      0.4.9
 Status:       Pre-release
 Python:       3.9+
 Dependencies: None. Stdlib only; never runs gam or the script it checks.
@@ -73,7 +73,7 @@ import sys
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
-__version__ = '0.4.8'
+__version__ = '0.4.9'
 
 HERE = Path(__file__).resolve().parent
 VERBS_DIR = HERE / 'verbs'
@@ -258,10 +258,17 @@ OBJECT_LABEL = {
 
 GAM_NAMES = {'gam', 'gam7', 'gamx', 'gamadv', 'gamadv-xtd3', 'gam.py'}  # gamx: the name some installs give GAM7 (CHK-20)
 ECHO_WORDS = {'echo', 'printf', 'write-host', 'write-output', 'rem', 'print', 'cat', 'grep', 'findstr', 'which',
-              'where', 'type', 'man', 'select-string', 'get-command'}
+              'where', 'type', 'man', 'select-string', 'get-command', 'throw', 'write-error', 'write-warning',
+              'write-verbose', 'write-debug', 'write-information', 'write-progress'}
+# Programs that write what is piped into them to a file
+WRITE_COMMANDS = {'tee', 'tee-object', 'out-file', 'set-content', 'add-content', 'export-csv'}
+# Programs that carry data off the computer; rsync, rclone, aws and gsutil are left out because backup scripts use them
+SEND_COMMANDS = {'curl', 'wget', 'scp', 'sftp', 'ftp', 'nc', 'ncat', 'netcat', 'mail', 'mailx', 'sendmail', 'mutt',
+                 'invoke-webrequest', 'iwr', 'invoke-restmethod', 'irm', 'send-mailmessage'}
 PREFIX_WORDS = {'sudo', 'time', 'exec', 'nohup', 'env', 'command', 'call', 'start', 'then', 'do', 'else', '{',
                 '!', 'if', 'while', 'until', 'xargs', 'nice', 'timeout', 'caffeinate', 'ssh', 'su', 'bash', 'sh', 'zsh',
-                'python', 'python3', 'py', 'cmd', 'powershell', 'pwsh', 'start-process', 'ionice', 'chrt', 'doas', 'runuser'}
+                'python', 'python3', 'py', 'cmd', 'powershell', 'pwsh', 'start-process', 'ionice', 'chrt', 'doas', 'runuser',
+                'flock', 'setsid', 'parallel'}
 # A paste that runs a script (python3 audit.py, bash ./offboard.sh) holds no gam
 # commands itself; the script it names is checked instead when it exists here.
 # python options that leave a program read from stdin as written (-x, for one, skips its first line)
@@ -290,6 +297,7 @@ LOCAL_RULES = [
     (CHANGES, r'\brm\s+', 'deletes local files'),
     (CHANGES, r'(?i)(?:^|[\s;&|])del\s+\S', 'deletes local files'),
     (CHANGES, r'(?i)\bRemove-Item\b', 'deletes local files'),
+    (CHANGES, r'(?i)(?:^|[;&|(]\s*)(?:ri|erase|rd|rmdir)\s+\S', 'deletes local files'),
     (CHANGES, r'(?i)\breg\s+add\b', 'changes the Windows registry'),
     (SUSPICIOUS, r'(?i)\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b', 'downloads a script and runs it'),
     (SUSPICIOUS, r'(?i)\b(?:iex|Invoke-Expression)\b', 'runs text as PowerShell code'),
@@ -310,7 +318,13 @@ FD_REDIRECT = re.compile(r'(^|\s)\d(?=[<>])')
 FILE_COMMANDS = {'[', '[[', 'test', 'cp', 'mv', 'ls', 'ln', 'rm', 'rmdir', 'mkdir', 'cd', 'pushd', 'chmod', 'chown',
                  'touch', 'stat', 'file', 'du', 'dirname', 'basename', 'realpath', 'readlink', 'tar', 'unzip', 'zip',
                  'shasum', 'sha256sum', 'md5', 'md5sum', 'diff', 'rsync', 'scp', 'test-path', 'copy-item', 'move-item',
-                 'remove-item', 'get-item', 'get-childitem', 'robocopy', 'xcopy', 'copy', 'move', 'del', 'dir', 'mklink'}
+                 'remove-item', 'get-item', 'get-childitem', 'robocopy', 'xcopy', 'copy', 'move', 'del', 'dir', 'mklink',
+                 'set-content', 'add-content', 'get-content', 'out-file', 'new-item', 'rename-item', 'expand-archive',
+                 'compress-archive'}
+# PowerShell commands that only build a path: inside an argument, (Join-Path $dir gam.exe) runs nothing
+PS_KEYWORDS = {'param', 'if', 'elseif', 'foreach', 'for', 'while', 'until', 'switch', 'function', 'filter', 'catch',
+               'trap', 'do', 'else', 'try', 'finally', 'begin', 'process', 'end'}
+PS_PATH_COMMANDS = {'join-path', 'split-path', 'resolve-path', 'convert-path'}
 # GAM=$(which gam), $t = Get-Command gam, $exe = Join-Path $dir "gam.exe": the variable holds gam's path
 GAM_LOOKUP = re.compile(r'(?i)\b(?:which|command\s+-v|type\s+-p|Get-Command|where(?:\.exe)?)\s+["\']?gam(?:7|\.exe)?\b'
                         r'|\bJoin-Path\b.*\bgam(?:\.exe)?\b')
@@ -936,8 +950,12 @@ class Context:
             p = base / file_tok
             if p.is_file():
                 if self.depth >= 3:
-                    return [Finding(self.file, line, UNKNOWN, f'batch files nested too deeply at {file_tok}', command)]
+                    return [Finding(self.file, line, UNKNOWN, f'batch files {NESTED} at {file_tok}', command)]
+                repeat = self.checker.again(self, p, None, line, command, 'gambatch')
+                if repeat:
+                    return [repeat]
                 inner = self.checker.check_file(p, depth=self.depth + 1, lang='gambatch')
+                self.checker.read(p, None, inner, 'gambatch')
                 for f in inner:
                     f.note = '; '.join(n for n in (f.note, f'from batch file run at {self.file} line {line}') if n)
                 return inner or [Finding(self.file, line, READ, f'runs batch file {file_tok}, which holds no commands', command)]
@@ -961,7 +979,11 @@ class Context:
             return [Finding(self.file, line, UNKNOWN, f'runs {script_tok}, which was not provided', command,
                             note='check that file too: gamcheck.py ' + script_tok)]
         if self.depth >= 3:
-            return [Finding(self.file, line, UNKNOWN, f'scripts nested too deeply at {p.name}', command)]
+            return [Finding(self.file, line, UNKNOWN, f'scripts {NESTED} at {p.name}', command)]
+        at = next((i for i, t in enumerate(seg) if t.strip('`"\'') == script_tok), None)
+        argv = [t for t in seg[at + 1:]] if at is not None else None
+        if at is not None and any(t.lower() in ('xargs', 'parallel', '-exec', '-execdir') for t in seg[:at]):
+            argv = None  # the arguments come from input the checker cannot see
         try:
             with open(p, 'rb') as fh:
                 head = fh.read(8192)
@@ -972,10 +994,9 @@ class Context:
             or b'\0' in head.split(b'\n', 1)[0]
         if binary:
             return [Finding(self.file, line, UNKNOWN, f'runs {p.name}, a program file rather than a script', command)]
-        at = next((i for i, t in enumerate(seg) if t.strip('`"\'') == script_tok), None)
-        argv = [t for t in seg[at + 1:]] if at is not None else None
-        if at is not None and any(t.lower() in ('xargs', 'parallel', '-exec', '-execdir') for t in seg[:at]):
-            argv = None  # the arguments come from input the checker cannot see
+        repeat = self.checker.again(self, p, argv, line, command)
+        if repeat:
+            return [repeat]
         inner = self.checker.check_file(p, depth=self.depth + 1, argv=argv)
         for f in inner:
             f.note = '; '.join(n for n in (f.note, f'from {p.name} run at {self.file} line {line}') if n)
@@ -984,6 +1005,7 @@ class Context:
         if not any(f.command.startswith('gam') for f in inner):
             inner.append(Finding(self.file, line, UNKNOWN, f'runs {p.name}, where no gam commands were found', command,
                                  note='if that script does run gam, the checker could not see how'))
+        self.checker.read(p, argv, inner)
         return inner
 
 
@@ -1001,7 +1023,7 @@ def _gam_name(tok, gam_vars, wrappers):
     """True when a token names the gam executable, a variable holding its path, or a wrapper function."""
     if tok is None:
         return False
-    raw = str(tok).strip('`"\'')
+    raw = str(tok).strip('`"\'').lstrip('@')  # @gam in a batch file: @ only hides the echo
     if raw in wrappers:
         return True
     var = re.fullmatch(r'\$\{?([A-Za-z_]\w*)(?::?[-=]([^}]*))?\}?|%([A-Za-z_]\w*)%|\$env:([A-Za-z_]\w*)', raw)
@@ -1014,6 +1036,29 @@ def _gam_name(tok, gam_vars, wrappers):
     if base.endswith('.exe'):
         base = base[:-4]
     return base in GAM_NAMES
+
+
+def _file_names(tokens):
+    """The file names tokens could name, as whole words: f=@x.json, -d@x.json, "f=@x.json;type=text/csv",
+    --upload-file=x.json and .\\x.json all name x.json. Bare options, URLs and /dev/* do not count, so
+    curl -o /dev/null after gam ... > /dev/null is not an upload of gam output."""
+    out = set()
+    for t in tokens:
+        t = str(t).strip('"\'')
+        if '://' in t:
+            continue
+        if '@' in t:
+            t = t.split('@', 1)[1].split(';')[0]
+        elif t.startswith('-'):
+            if '=' not in t:
+                continue
+            t = t.split('=', 1)[1]
+        else:
+            t = t.rsplit('=', 1)[-1]
+        t = re.sub(r'^(?:\.[\\/])+', '', t.lstrip('<'))  # ./u.csv, .\u.csv and u.csv are one file
+        if len(t) > 1 and not t.startswith(('/dev/', '-')):
+            out.add(t)
+    return out
 
 
 def _dynamic(tok, lang):
@@ -1138,6 +1183,8 @@ def _logical_lines(text, lang):
                 heredoc = heredoc[1:] or None
                 if heredoc:
                     bodies[heredoc_line].append([])
+                if lang == 'powershell':
+                    raw = raw.lstrip()[len(word):]  # "@ | Set-Content ...: what follows the here-string is code
             else:
                 bodies[heredoc_line][-1].append((n, raw.lstrip('\t') if tabs else raw))
             raw, quote = _strip_comment(raw, lang)[0], ''
@@ -1173,6 +1220,96 @@ class _Lines(list):
     """Logical lines; unclosed is the line of a heredoc that never found its end marker, else None;
     bodies maps the logical line heredocs start on to each heredoc's body lines as written, in order."""
     unclosed, bodies = None, {}
+
+
+# $__SUBST<n>__ stands in for a lifted command substitution: a value known only at runtime
+SUBST_RE = re.compile(r'\$__SUBST\d+__')
+
+
+def _lift_substitutions(line, ids):
+    """Split each $(...) and `...` outside single quotes out of a shell line: returns the line with a numbered
+    placeholder in each place, and (placeholder, command) for each (the shell runs them first). ids is a one-item
+    list holding the next number. $(which X), $(command -v X) and $(type -p X) become X itself, so
+    sudo `which gam` delete user x still names gam. Left in place, an unquoted substitution split the command
+    around it, so gam redirect csv `mktemp` delete user x lost its delete. Inside backticks the first unescaped
+    backtick closes, whatever the quotes, and \\` \\\\ \\$ are unescaped. A substitution holding a heredoc stays
+    (copied whole), since heredoc bodies are matched to the line by position; $((...)) is arithmetic and stays."""
+    out, inner, quote, i = [], [], '', 0
+    while i < len(line):
+        c = line[i]
+        if c == '\\' and quote != "'":
+            out.append(line[i:i + 2])
+            i += 2
+            continue
+        if not quote and line.startswith("$'", i):
+            j = i + 2
+            while j < len(line) and line[j] != "'":
+                j += 2 if line[j] == '\\' else 1
+            out.append(line[i:j + 1])  # $'it\'s': an ANSI-C string, where \' does not close it
+            i = j + 1
+            continue
+        if c in '\'"' and quote in ('', c):
+            quote = '' if quote else c
+        elif quote != "'" and line.startswith('$(', i):
+            depth, j = 1, i + 2
+            while j < len(line) and depth:
+                depth += (line[j] == '(') - (line[j] == ')')
+                j += 1
+            body = line[i + 2:j - 1 if depth == 0 else j]
+            # $(( $(wc -l < f) - 1 )) is arithmetic: copied whole, as before, so nothing inside is lifted
+            arithmetic = line.startswith('$((', i)
+            out.append(line[i:j] if arithmetic or '<<' in body else _lifted(body, inner, ids, _whole_word(line, i, j)))
+            i = j
+            continue
+        elif quote != "'" and c == '`':
+            j, text = i + 1, []
+            while j < len(line) and line[j] != '`':
+                if line[j] == '\\' and line[j + 1:j + 2] in ('`', '\\', '$'):
+                    j += 1
+                text.append(line[j])
+                j += 1
+            # one left in place is copied whole, so its closing backtick is not read as an opening one
+            body = ''.join(text)
+            out.append(line[i:j + 1] if '<<' in body else _lifted(body, inner, ids, _whole_word(line, i, j + 1)))
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out), inner
+
+
+BATCH_IF = re.compile(r'(?i)^\s*if\s+(?:/i\s+)?(?:not\s+)?(?:exist\s+(?:"[^"]*"|\S+)|defined\s+\S+|errorlevel\s+\d+|'
+                      r'"[^"]*"\s*==\s*"[^"]*"|\S+?\s*==\s*\S+|\S+\s+(?:equ|neq|lss|leq|gtr|geq)\s+\S+)\s*')
+
+
+def _batch_parts(line):
+    """A batch line with each leading if condition dropped (if "%ID%"=="" gam ... runs gam; %ID% is no program),
+    and the command a for /f runs ('...' or usebackq `...`) swapped out and returned, with ^| ^& ^< ^> unescaped,
+    since cmd runs it first."""
+    while (m := BATCH_IF.match(line)) and m.end() < len(line):
+        line = line[m.end():]
+    m = re.match(r"(?i)\s*for\s+/f\b.*?\bin\s*\(\s*(['`])(.*?)\1\s*\)", line)
+    if not m:
+        return line, []
+    command = re.sub(r'\^([|&<>])', r'\1', m.group(2))
+    # the quotes go too, so the rewritten line is not matched again
+    return line[:m.start(1)] + 'command' + line[m.end(2) + 1:], [command]
+
+
+def _whole_word(line, start, end):
+    """True when line[start:end] is a word of its own: spaces or the line's ends on both sides."""
+    return (start == 0 or line[start - 1].isspace()) and (end >= len(line) or line[end].isspace())
+
+
+def _lifted(body, inner, ids, whole):
+    """The text that replaces one lifted substitution, recording the command it runs. A whole-word $(which X)
+    is X; glued to other text (doit"$(which gam)") it stays a runtime value."""
+    found = whole and re.fullmatch(r'\s*(?:which|command\s+-v|type\s+-p)\s+([\w./-]+)\s*', body)
+    if found:
+        return found.group(1)
+    ids[0] += 1
+    inner.append((f'$__SUBST{ids[0]}__', body))
+    return inner[-1][0]
 
 
 def _ansi_c_quotes(line):
@@ -1465,12 +1602,47 @@ def _mode_scope(lines, argv):
     return dead, f'mode read from the arguments: {shown}; {{set_aside}} gam line(s) in other branches are not counted'
 
 
+NESTED = 'nested too deeply'
+RUNS_ITSELF = 'which is still being read (it runs itself)'
+
+
 class Checker:
     """Reads script files and collects findings for each."""
 
     def __init__(self, tables=None):
         self.tables = tables or Tables()
         self.gam = GamParser(self.tables)
+        # (reader, file, arguments) -> worst level of its complete first reading, or None while it is being read;
+        # the arguments are part of the key because they choose which mode of the script runs
+        self.seen = {}
+
+    def again(self, ctx, path, argv, line, command, lang=None):
+        """A finding for a file already read the same way in this run, or None on a first visit (now recorded).
+        Reading it again repeats every finding, and a script that runs itself never ends. The level is the first
+        reading's worst, since that reading may sit in a branch the caller's mode rules out."""
+        key = self._key(path, argv, lang)
+        if key not in self.seen:
+            self.seen[key] = None
+            return None
+        level = self.seen[key]
+        if level is None:
+            return Finding(ctx.file, line, UNKNOWN, f'runs {Path(path).name}, {RUNS_ITSELF}',
+                           command, note='check what the repeated run changes on its own')
+        return Finding(ctx.file, line, level, f'runs {Path(path).name} again, whose commands are listed where it is '
+                       'first read', command)
+
+    def read(self, path, argv, inner, lang=None):
+        """Keep the worst level of a file's reading, taken before the caller sets any of it aside. A reading cut
+        short by the depth limit or by a file still being read is not kept: a later visit could see more."""
+        key = self._key(path, argv, lang)
+        if any(NESTED in f.what or RUNS_ITSELF in f.what for f in inner):
+            del self.seen[key]
+        else:
+            self.seen[key] = max((f.level for f in inner if not f.aside), default=READ)
+
+    @staticmethod
+    def _key(path, argv, lang):
+        return lang, Path(path).resolve(), None if argv is None else tuple(argv)
 
     def check_file(self, path, depth=0, lang=None, argv=None):
         """Return the findings for one file."""
@@ -1491,6 +1663,8 @@ class Checker:
         checked on its own; with it, a shell script's lines in other modes' branches are set aside.
         """
         ctx = Context(name, base_dirs or [Path.cwd()], self, depth)
+        if depth == 0:
+            self.seen = {}
         if lang == 'python':
             findings = self._python(text, ctx)
         else:
@@ -1525,7 +1699,7 @@ class Checker:
     def _shell_like(self, text, lang, ctx, argv=None):
         lines = _logical_lines(text, lang)
         gam_vars, wrappers, wrapper_lines = self._shell_aliases(lines, lang)
-        findings, code_lines, py_lines = [], [], set()
+        findings, code_lines, py_lines, gam_files = [], [], set(), set()
         if lines.unclosed:
             # a heredoc that never ends is most likely an end marker this reader got wrong, so the
             # quoting of every line after it is in doubt
@@ -1534,8 +1708,29 @@ class Checker:
         dead, mode_note = _mode_scope(lines, argv) if argv is not None else (set(), '')
         if mode_note:
             findings.append(Finding(ctx.file, 0, READ, mode_note, aside='note'))
-        for n, line in lines:
+        # (line number, text, the line as written, the placeholder this text was lifted from)
+        work = [(n, line, line, None, 0) for n, line in reversed(lines)]
+        subst_ids, gam_substs, subst_text = [0], set(), {}  # gam_substs: placeholders whose command runs gam
+        while work:
+            n, line, written, sid, nest = work.pop()
             body = line.strip()
+            inner = []  # (placeholder or None, command) the line runs before itself
+            if lang == 'shell':
+                body, inner = _lift_substitutions(body, subst_ids)
+                subst_text.update(inner)
+            elif lang == 'batch':
+                body, commands = _batch_parts(body)
+                inner = [(None, c) for c in commands]
+            if inner and nest >= 50:
+                findings.append(Finding(ctx.file, n, UNKNOWN, 'command substitutions nested too deeply to read',
+                                        short([written.strip()]), note='check this line on its own'))
+                inner = []
+            if inner:
+                # each runs first, read as a command of this line with this script's wrappers and variables;
+                # then the line itself, with a runtime value in their place
+                work.append((n, body, written, sid, nest))
+                work.extend((n, t, t, ph, nest + 1) for ph, t in reversed(inner))
+                continue
             if not body or (lang == 'batch' and re.match(r'(?i)^(rem\b|::)', body)):
                 continue
             first = len(findings)
@@ -1546,6 +1741,9 @@ class Checker:
                                             'runs an operating system command from a tbatch file'))
                 continue
             segments, seps, cur = [], [], []
+            if lang == 'powershell':
+                # a brace glued to a word is still a block edge: ForEach-Object {gam ... $_}
+                toks = [x for t in toks for x in re.split(r'^(\{)|(\})$', t) if x]
             for t in toks:
                 # shlex glues a run of punctuation into one token: ');' after $(...) is two separators
                 if t in SEPARATORS or (t and set(t) <= set(';&|()')):
@@ -1556,16 +1754,41 @@ class Checker:
                     cur.append(t)
             segments.append(cur)
             seps.append('')
-            local_text = []
+            local_text, subs, followed, heredocs, ran_gam = [], None, set(), 0, False
+            groups, after_arg = [], False
             for i, (seg, sep) in enumerate(zip(segments, seps)):
-                seg = self._drop_redirects(seg)
-                at = self._gam_position(seg, gam_vars, wrappers)
+                before, heredocs = heredocs, heredocs + sum(t in ('<<', '<<-') for t in seg)  # a running count: re-summing was n^2
+                if i == 0 or seps[i - 1] not in ('|', '|&'):
+                    from_gam = False  # whether this pipe carries gam output or a file gam wrote
+                # PowerShell: (...) after a command word is one of its arguments, and so are the words after the )
+                # (Copy-Item (Join-Path $d "gam.exe") $gamExe -Force); after & or at a line start it runs
+                in_arg, continues, after_arg = groups[-1] if groups else '', after_arg, False
+                if lang == 'powershell' and sep == '(':
+                    # the command the group is an argument of; '' after a keyword (param(...), if (...)) or none
+                    outer = self._head(self._drop_redirects(seg)) if seg else ''
+                    groups.append('' if outer in PS_KEYWORDS else outer)
+                elif lang == 'powershell' and sep == ')' and groups:
+                    after_arg = groups.pop()
+                raw_seg, seg = seg, self._drop_redirects(seg)
+                at = None if continues else self._gam_position(seg, gam_vars, wrappers)
+                head, named = self._head(seg), self._read_names(raw_seg) & gam_files
+                # a word holding the output of a substitution that ran gam: curl -d "$(gam print users)"
+                from_subst = any(m in gam_substs for t in raw_seg for m in SUBST_RE.findall(t))
+                ran_gam = ran_gam or at is not None or from_subst
+                if at is not None:
+                    gam_files |= _file_names(self._gam_outputs(raw_seg, seg[at + 1:]))
+                elif from_gam and head in WRITE_COMMANDS:
+                    gam_files |= _file_names(self._written(seg, head))
+                elif head in SEND_COMMANDS and (from_gam or named or from_subst):
+                    sent = f'a file gam wrote ({min(named)})' if named else 'gam output'
+                    findings.append(Finding(ctx.file, n, SUSPICIOUS, f'sends {sent} off this computer', short(seg),
+                                            security='tenant data or the GAM credential can leave through here'))
+                from_gam = from_gam or at is not None or bool(named) or from_subst
                 if at is None:
                     # python3 - <<'EOF' runs that heredoc as a program, so it is also read as Python (CHK-16);
                     # the shell reader still reads the body, since an unquoted <<EOF runs $(...) in it first
-                    doc = self._python_heredoc(segments[i], lines.bodies.get(n),
-                                               sum(t in ('<<', '<<-') for s in segments[:i] for t in s),
-                                               segments[:i])
+                    docs = lines.bodies.get(n)
+                    doc = self._python_heredoc(segments[i], docs, before, segments[:i] if docs else ())
                     if isinstance(doc, str):
                         findings.append(Finding(ctx.file, n, UNKNOWN, doc, short(seg), note='check the Python it runs on its own'))
                     elif doc:
@@ -1576,13 +1799,32 @@ class Checker:
                             findings.append(f)
                     if seg and seg[0].lower().strip('`"\'') in ECHO_WORDS and lang in ('shell', 'gambatch', 'powershell'):
                         # echo "$(gam delete ...)" prints text but the shell runs the substitution first
-                        for inner in self._substitutions(body, lang):
-                            if inner in ' '.join(seg):
+                        if subs is None:
+                            subs = self._substitutions(body, lang)
+                        for inner in subs:
+                            # each substitution is read once per line: 2,000 echo segments each re-reading all
+                            # 2,000 substitutions took minutes
+                            if inner not in followed and inner in ' '.join(seg):
+                                followed.add(inner)
                                 for f in self.check_text(inner, ctx.file, lang, ctx.base_dirs, ctx.depth + 1):
                                     f.line = n
                                     f.note = '; '.join(x for x in (f.note, 'run by a command substitution inside echo/printf') if x)
                                     findings.append(f)
-                    if self._gam_hidden(seg, gam_vars, wrappers):
+                    program = next((re.split(r'[\\/]', t.strip('`"\''))[-1].lower() for t in seg
+                                  if not re.fullmatch(r'[A-Za-z_]\w*=.*', t)), '')  # bash is a prefix word to _head
+                    if program == 'eval' or program in ('bash', 'sh', 'zsh', 'dash', 'ksh', 'pwsh', 'powershell'):
+                        code = seg[1:] if program == 'eval' else seg[next((j for j, t in enumerate(seg)
+                                                                     if t.lower() in ('-c', '-command')), len(seg)):]
+                        if any(SUBST_RE.search(t) for t in code):
+                            findings.append(Finding(ctx.file, n, UNKNOWN, 'runs code that a command substitution produces',
+                                                    short(seg), note='check what that command prints on its own'))
+                    if (program.startswith('python') and '-' in seg and (i == 0 or seps[i - 1] not in ('|', '|&'))
+                            and not any(t in ('<<', '<<-', '<<<', '<') or re.fullmatch(r'0?<', t) for t in raw_seg)):
+                        # python3 - x.py with no heredoc or pipe: the program comes from a stdin the checker cannot see
+                        findings.append(Finding(ctx.file, n, UNKNOWN, 'python runs a program read from standard input',
+                                                short(seg), note='check what is fed to it on its own'))
+                    path_only = continues or (in_arg in FILE_COMMANDS and self._head(seg) in PS_PATH_COMMANDS)
+                    if not path_only and self._gam_hidden(seg, gam_vars, wrappers):
                         findings.append(Finding(ctx.file, n, UNKNOWN, 'gam appears in a command the checker could not follow',
                                                 short(seg), note='handed to another program (bash -c, ssh, Start-Process); check the inner command on its own'))
                     elif (script := self._script_path(seg)) is not None:
@@ -1602,8 +1844,10 @@ class Checker:
                         and any(t.startswith(('$@', '"$@', '$*', '@args', '%*')) for t in args)):
                     continue  # the body of a wrapper function; its callers are checked instead
                 findings.extend(self.gam.parse(args, ctx, n))
+            if sid and ran_gam:
+                gam_substs.add(sid)
             findings.extend(self._local(' '.join(t for t in local_text if t), ctx, n))
-            if DOWNLOAD_RUN.search(body) and not any(f.level == SUSPICIOUS for f in findings[first:]):
+            if DOWNLOAD_RUN.search(written) and not any(f.level == SUSPICIOUS for f in findings[first:]):
                 findings.append(Finding(ctx.file, n, SUSPICIOUS, 'downloads a script and runs it', short([body]),
                                         note='on this computer'))
             if n in dead:
@@ -1620,6 +1864,10 @@ class Checker:
                 if n not in py_lines and not raw.lstrip().startswith('#') and GAM_LIST.search(raw):
                     findings.append(Finding(ctx.file, n, UNKNOWN, 'runs gam from code the checker could not follow',
                                             short([raw.strip()]), note='check what reads this line on its own'))
+        for f in findings:
+            # the report shows each substitution as written, not the placeholder it was read through
+            f.what, f.command = (SUBST_RE.sub(lambda m: f'$({subst_text.get(m.group(), "...")})', x)
+                                 for x in (f.what, f.command))
         if not any(f.command.startswith('gam') for f in findings) and ctx.depth == 0:
             findings.append(Finding(ctx.file, 0, UNKNOWN, f'no gam commands found in {len(lines)} lines',
                                     note='if this script does run gam, the checker could not see how'))
@@ -1690,6 +1938,8 @@ class Checker:
             return None
         args = [t.strip('`"\'') for t in seg[k + 1:]]
         runner = re.split(r'[\\/]', word)[-1].lower().removesuffix('.exe')
+        if '-' in args and runner.startswith(('python', 'py')):
+            args = args[:args.index('-')]  # python3 - "$OUT/x.csv" <<'PY': after - come the program's own arguments
         if any(t.lower() in ('-m', '-c') or (runner in ('pwsh', 'powershell') and _ps_inline(t)) for t in args):
             return None  # bash -e x.sh still runs x.sh: the PowerShell switches count only for PowerShell
         names = [t for t in args if not t.startswith(('-', 'http://', 'https://'))]
@@ -1771,7 +2021,12 @@ class Checker:
         # Fails closed: a substitution choosing the program is CANNOT TELL whatever it holds, since what it
         # expands to is runtime ("$(which python3)" -, `true` timeout -k 5 python3 -). Unquoted $(...) is split
         # off as earlier segments, leaving '- << EOF' or '<< EOF' here; words after it are read as usual.
-        if docs and own and k < len(seg) and ('$(' in seg[k] or seg[k].startswith('`')):
+        if k < len(seg) and SUBST_RE.fullmatch(seg[k]):
+            # a lifted $(which python3) - <<EOF chose the program; $(which sudo) tee x <<EOF is a prefix before it
+            if docs and own and (k + 1 >= len(seg) or seg[k + 1].startswith('-')):
+                return 'the program reading this heredoc is chosen at runtime'
+            k += 1
+        if docs and own and k < len(seg) and ('$(' in seg[k] or seg[k].startswith('`') or SUBST_RE.search(seg[k])):
             return 'the program reading this heredoc is chosen at runtime'
         if docs and own and (k >= len(seg) or seg[k].startswith('-')) and \
                 any(p and p[-1] == '$' and next((t for t in p[:-1] if not re.fullmatch(r'[A-Za-z_]\w*=.*', t)), 'sudo').lower()
@@ -1780,6 +2035,8 @@ class Checker:
         if not docs or not own or k >= len(seg) or not is_py(seg[k]):
             return None
         args = seg[k + 1:]
+        if '-' in args:
+            args = args[:args.index('-') + 1]  # the words after - are the heredoc program's own arguments
         # a script file, -c CODE or -m MOD (also glued, -mjson.tool, or after no-value flags, -uc): not the heredoc;
         # -W and -X take a value, so -Wcm is -W with the value cm and the program is still the heredoc
         if any(not t.startswith('-') or re.fullmatch(r'-[bBdEiIOPqRsSuvx]*[cm].*', t) for t in args):
@@ -1789,6 +2046,65 @@ class Checker:
         if any(t not in PYTHON_PLAIN_OPTIONS for t in args):
             return f'python runs the heredoc with options the checker does not follow ({" ".join(args)})'
         return docs[before + len(own) - 1] if before + len(own) <= len(docs) else None
+
+    @staticmethod
+    def _head(seg):
+        """The program a segment runs, past assignments ($r = included) and prefix words with their options
+        (timeout 30 curl, sudo -u bob curl): /usr/bin/curl and curl.exe read as curl."""
+        words = [re.split(r'[\\/]', t.strip('`"\''))[-1].lower().removesuffix('.exe') for t in seg]
+        start = 2 if len(seg) > 2 and seg[0].startswith('$') and seg[1] in ('=', '+=', '-=', '??=') else 0
+        for j in range(start, len(seg)):
+            if re.fullmatch(r'[A-Za-z_]\w*=.*', seg[j]):
+                continue
+            if words[j] not in PREFIX_WORDS:
+                return words[j]
+            behind = next((w for w in words[j + 1:] if w in SEND_COMMANDS or w in WRITE_COMMANDS), None)
+            if behind:
+                return behind
+        return ''
+
+    @staticmethod
+    def _read_names(raw_seg):
+        """Files a command reads: its words and input redirects, not its own output redirects or the file a
+        download writes (-o, -O, --output, -OutFile), so curl ... -o report.csv >> run.log sends neither."""
+        writes = {j + 1 for j, t in enumerate(raw_seg[:-1])
+                  if re.fullmatch(r'\d?>{1,2}|&>>?|>\|', t) or t.lower() in ('-o', '--output', '--output-document', '-outfile')}
+        return _file_names(t for j, t in enumerate(raw_seg)
+                           if j not in writes and not t.lower().startswith(('--output=', '--output-document=')))
+
+    @staticmethod
+    def _written(seg, head):
+        """The file a write command in a gam pipe writes: tee's non-option words; for Out-File, Export-Csv and the
+        like, the -Path, -FilePath or -LiteralPath value, else the first word that is not an option or its value."""
+        at = next((j for j, t in enumerate(seg) if re.split(r'[\\/]', t.strip('`"\''))[-1].lower().removesuffix('.exe') == head), 0)
+        rest = seg[at + 1:]
+        if head == 'tee':
+            return [t for t in rest if not t.startswith('-')]
+        switches = {'-append', '-force', '-noclobber', '-nonewline', '-notypeinformation', '-passthru'}
+        j = 0
+        while j < len(rest):
+            t = rest[j].lower()
+            if t in ('-path', '-filepath', '-literalpath') and j + 1 < len(rest):
+                return [rest[j + 1]]
+            if not t.startswith('-'):
+                return [rest[j]]
+            j += 1 if t in switches else 2
+        return []
+
+    @staticmethod
+    def _gam_outputs(raw_seg, args):
+        """Files a gam command writes: shell redirects, gam redirect csv|stdout|stderr <file> and oauth export <file>.
+
+        shortcut: other gam file options (targetfolder, downloads) are not read; add them if an upload of one is missed.
+        """
+        out = [raw_seg[j + 1] for j, t in enumerate(raw_seg[:-1]) if re.fullmatch(r'\d?>{1,2}|&>>?|>\|', t)]
+        words = [low(t) for t in args]
+        for j, w in enumerate(words[:-1]):
+            if w == 'redirect' and j + 2 < len(args):
+                out.append(args[j + 2])
+            elif w == 'export' and j and words[j - 1] == 'oauth':
+                out.append(args[j + 1])
+        return out
 
     @staticmethod
     def _drop_redirects(seg):
@@ -1806,9 +2122,13 @@ class Checker:
     @staticmethod
     def _gam_position(seg, gam_vars, wrappers):
         """Index of the gam executable when it is the command being run, not text passed to echo or grep."""
+        if len(seg) > 3 and re.fullmatch(r'(?:\[[^\]]*\])*\$\S*', seg[0]) and seg[1] in ('=', '+=', '-=', '??='):
+            # $r = gam print users: PowerShell runs the right-hand side; $gam = "C:\GAM7\gam.exe" has no arguments
+            at = Checker._gam_position(seg[2:], gam_vars, wrappers)
+            return None if at is None else at + 2
         k = 0
         while k < len(seg):
-            t = seg[k].strip('`')
+            t = seg[k].strip('`').lstrip('@')  # @call gam ... in a batch file: @ only hides the echo
             if re.fullmatch(r'[A-Za-z_]\w*=.*', t):
                 k += 1  # VAR=value prefix or plain assignment, even when the value is a gam path
                 continue
@@ -1946,6 +2266,10 @@ PY_LOCAL = {
     'compile': (UNKNOWN, 'compiles Python code built at runtime'),
 }
 PLACEHOLDER = '\x00'
+# Libraries whose calls the reader does not follow: sh and plumbum run programs (gam among them) without subprocess
+LIBRARY_IMPORTS = {'sh': 'runs programs through the sh library', 'plumbum': 'runs programs through plumbum',
+                   'googleapiclient': "calls Google's APIs directly, not through gam",
+                   'apiclient': "calls Google's APIs directly, not through gam"}
 # match/case nodes exist from Python 3.10; on 3.9 these are empty and match nothing
 MATCH_CAPTURES = tuple(getattr(ast, n) for n in ('MatchAs', 'MatchStar') if hasattr(ast, n))
 MATCH_REST = tuple(getattr(ast, n) for n in ('MatchMapping',) if hasattr(ast, n))
@@ -2055,6 +2379,11 @@ class _PythonReader:
                 self.fn = self._enclosing(node)
                 self.local = self.scopes.get(self.fn, {})
                 self._call(node)
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and not getattr(node, 'level', 0):  # from .sh is the script's own
+                mods = [node.module or ''] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
+                for what in {LIBRARY_IMPORTS[m.split('.')[0]] for m in mods if m.split('.')[0] in LIBRARY_IMPORTS}:
+                    self.findings.append(Finding(self.ctx.file, node.lineno, UNKNOWN, what, ast.unparse(node)[:140],
+                                                 note='what it changes is not read; check those calls on their own'))
         self._strings()
         self.findings.extend(self._credentials())
         return self.findings
@@ -2531,6 +2860,9 @@ def verdict(findings):
     return max((f.level for f in findings if not f.aside), default=UNKNOWN)
 
 
+# control codes rewrite the screen; bidi and zero-width characters reorder or hide report text
+CONTROL_CHARS = re.compile('[\x00-\x09\x0b-\x1f\x7f-\x9f\xad؜​-‏ -‮⁠-⁤⁦-⁩'
+                           '﻿\U000e0000-\U000e007f]')
 DOTS = ['\U0001F7E2', '\U0001F7E0', '⚪', '\U0001F534', '\U0001F534']  # green, orange, white, red, red; by level
 
 
@@ -2607,7 +2939,8 @@ def render(path, findings, tables, quiet=False, dots=False):
             out.append(f'  {"":<8} {pad}{"":<12} docs: {f.docs}')
     out += ['', 'This is a reading of the script text, not a guarantee. It says what a command would DO,',
             'never whether GAM will accept it. Values chosen at runtime show as CANNOT TELL.']
-    return '\n'.join(out)
+    # names and commands come from the script, so its terminal control codes must not reach the screen
+    return CONTROL_CHARS.sub(lambda m: m.group().encode('unicode_escape').decode('ascii'), '\n'.join(out))
 
 
 # Forum posts copy the shell prompt along with the command ("$ gam ...",
@@ -2777,7 +3110,11 @@ def main(argv=None):
     ap.add_argument('--json', action='store_true', help='machine-readable output')
     ap.add_argument('--quiet', action='store_true', help='hide read-only lines')
     opts = ap.parse_args(argv)
-    checker = Checker()
+    try:
+        checker = Checker()
+    except (OSError, ValueError, KeyError) as e:
+        print(f'gamcheck: cannot read the GAM command tables in {VERBS_DIR}: {e}', file=sys.stderr)
+        return UNKNOWN
     worst, reports = READ, []
     if opts.paste or not opts.scripts:
         opts.scripts = ['-'] + [s for s in opts.scripts if s != '-']
