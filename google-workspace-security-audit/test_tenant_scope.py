@@ -3056,8 +3056,16 @@ class TestOpenReport(unittest.TestCase):
     def test_relative_path_is_resolved(self):
         # The default output directory is relative, and as_uri() rejects a
         # relative path, so the report never opened on a default run.
+        # The file exists, as in a real run: Python 3.9's resolve() on Windows
+        # leaves a missing file's path relative, and as_uri() then refuses it.
         args = argparse.Namespace(no_open=False)
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(d.name)
         rel = Path("tenant_audit_runs") / "run" / "audit_report.html"
+        rel.parent.mkdir(parents=True)
+        rel.write_text("<html></html>", encoding="utf-8")
         self.assertTrue(ts.open_report(rel, args))
         self.assertEqual([rel.resolve().as_uri()], self.opened)
 
