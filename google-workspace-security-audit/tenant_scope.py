@@ -48,8 +48,8 @@ YOU ASSUME ALL RISK ASSOCIATED WITH THE USE OF THIS SOFTWARE.
 
 Author:       Paul Ogier
 Created:      2026-08-15
-Updated:      2026-11-04
-Version:      1.8.0
+Updated:      2026-12-16
+Version:      1.8.1
 Status:       Production
 Python:       3.9+
 Dependencies: GAM ADV X (GAM7) only. Stdlib only on the Python side.
@@ -125,6 +125,12 @@ Notes that matter when reading results:
     in the report where they apply.
 
 Changelog
+  2026-12-16 - v1.8.1 - Windows: saving manifest.json no longer stops the
+                        run with "PermissionError: [WinError 5] Access is
+                        denied" when Defender, the search indexer or a
+                        backup agent briefly holds the file just written.
+                        The swap is retried for a few seconds, then the
+                        manifest is written in place. Issue #29.
   2026-11-04 - v1.8.0 - Fixes from a full review. External sharing is never
                         judged without the tenant's domain list. A check that
                         raises no longer turns last run's findings into
@@ -321,7 +327,7 @@ csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 # CONFIGURATION
 ###############################################################################
 
-SCRIPT_VERSION = "1.8.0"
+SCRIPT_VERSION = "1.8.1"
 
 # [OPTIONAL] Startup check against the remote VERSION file. Fail-silent.
 CHECK_FOR_UPDATES = True
@@ -1060,6 +1066,32 @@ def external_pm_args(internal_domains: List[str]) -> List[str]:
 # RUN CONTEXT / MANIFEST
 ###############################################################################
 
+def _replace_with_retry(src: Path, dst: Path, text: str):
+    """os.replace, tolerant of Windows holding the target open.
+
+    On Windows, Defender, the search indexer or a backup agent often opens a
+    file that was just written, without delete sharing, and the rename onto
+    it fails with WinError 5 or 32 for a few hundred milliseconds. Retry for
+    a few seconds; if the lock still holds, write the target in place (not
+    atomic, but better than losing the run), and only then give up.
+    """
+    delay = 0.05
+    for _ in range(12):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if os.name != "nt":
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.5)
+    dst.write_text(text, encoding="utf-8")
+    try:
+        src.unlink()
+    except OSError:
+        pass
+
+
 class RunContext:
     """Everything the collect/check/render stages share for one run."""
 
@@ -1101,8 +1133,9 @@ class RunContext:
         # must leave the previous manifest, not a truncated one (it carries
         # the customer ID the other-customer refusal depends on).
         tmp = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
-        tmp.write_text(json.dumps(self.manifest, indent=2), encoding="utf-8")
-        os.replace(tmp, self.manifest_path)
+        text = json.dumps(self.manifest, indent=2)
+        tmp.write_text(text, encoding="utf-8")
+        _replace_with_retry(tmp, self.manifest_path, text)
 
     def module_status(self, key: str) -> str:
         return self.manifest["modules"].get(key, {}).get("status", "")

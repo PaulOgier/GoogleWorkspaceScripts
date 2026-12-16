@@ -4591,5 +4591,56 @@ change_user_access,boss@example.com,2026-10-02T09:00:00Z,d5,Deck,can_view,x@part
         self.assertTrue(any("domains" in r for r in reasons))
 
 
+class TestManifestReplaceRetry(unittest.TestCase):
+    """Issue #29: on Windows a scanner holding manifest.json made the
+    rename fail with WinError 5 and the whole run stop."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.src = self.dir / "manifest.json.tmp"
+        self.dst = self.dir / "manifest.json"
+        self.src.write_text("new", encoding="utf-8")
+        self.dst.write_text("old", encoding="utf-8")
+        self._replace, self._sleep, self._name = (
+            ts.os.replace, ts.time.sleep, ts.os.name)
+        ts.time.sleep = lambda s: None
+
+    def tearDown(self):
+        ts.os.replace, ts.time.sleep = self._replace, self._sleep
+        ts.os.name = self._name
+        self.tmp.cleanup()
+
+    def test_retries_until_lock_clears(self):
+        calls = []
+        real = self._replace
+
+        def flaky(a, b):
+            calls.append(1)
+            if len(calls) < 3:
+                raise PermissionError(5, "Access is denied")
+            real(a, b)
+        ts.os.replace, ts.os.name = flaky, "nt"
+        ts._replace_with_retry(self.src, self.dst, "new")
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.dst.read_text(encoding="utf-8"), "new")
+        self.assertFalse(self.src.exists())
+
+    def test_writes_in_place_when_lock_never_clears(self):
+        def locked(a, b):
+            raise PermissionError(5, "Access is denied")
+        ts.os.replace, ts.os.name = locked, "nt"
+        ts._replace_with_retry(self.src, self.dst, "new")
+        self.assertEqual(self.dst.read_text(encoding="utf-8"), "new")
+        self.assertFalse(self.src.exists())
+
+    def test_other_platforms_raise_at_once(self):
+        def locked(a, b):
+            raise PermissionError(13, "Permission denied")
+        ts.os.replace, ts.os.name = locked, "posix"
+        with self.assertRaises(PermissionError):
+            ts._replace_with_retry(self.src, self.dst, "new")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
